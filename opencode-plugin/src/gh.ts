@@ -2,29 +2,28 @@ import { resolve } from "node:path";
 import { NodeServices } from "@effect/platform-node";
 import { Tool } from "@opencode/schema/tool";
 import {
-  AgentTask,
-  Alias,
   Api,
   Attachment,
+  Auth,
   Autolink,
   Cache,
-  Codespace,
   Comment,
-  Config,
   DeployKey,
   Discussion,
-  Gh,
-  GhCommandError,
-  GhDecodeError,
-  GhInvalidOptionsError,
-  GhTimeoutError,
   Gist,
+  GitHub,
+  GitHubDecodeError,
+  GitHubFileError,
+  GitHubGraphQLError,
+  GitHubHttpError,
+  GitHubInvalidOptionsError,
+  GitHubNetworkError,
+  GitHubTimeoutError,
   GpgKey,
   Graphql,
   Issue,
   IssueArtifact,
   Label,
-  layer as ghClientLayer,
   Org,
   Project,
   PullRequest,
@@ -34,14 +33,32 @@ import {
   Ruleset,
   Search,
   Secret,
-  Skill,
   SshKey,
-  Stack,
-  Status,
   Template,
   Variable,
   Workflow,
 } from "@timmo001/effect-gh";
+import {
+  AgentTask,
+  Alias,
+  Codespace,
+  Config,
+  Gh,
+  GhCommandError,
+  GhDecodeError,
+  GhInvalidOptionsError,
+  GhOutputLimitError,
+  GhPlatformError,
+  GhTimeoutError,
+  layer as ghClientLayer,
+  PullRequest as CliPullRequest,
+  Release as CliRelease,
+  Repository as CliRepository,
+  Secret as CliSecret,
+  Skill,
+  Stack,
+  Status,
+} from "@timmo001/effect-gh/cli";
 import {
   type Duration,
   Effect,
@@ -67,7 +84,16 @@ import {
   toToolError,
 } from "./tool";
 
-const ghLayer = ghClientLayer().pipe(Layer.provide(NodeServices.layer));
+const cliLayer = ghClientLayer().pipe(Layer.provide(NodeServices.layer));
+
+/** The REST and GraphQL client, with the token read from gh once per call, beside the gh CLI for what the API can't do. */
+const ghLayer = Layer.mergeAll(
+  Auth.layerFromGhCli().pipe(Layer.provide(NodeServices.layer)),
+  cliLayer,
+);
+
+/** What a gh tool's effects need. */
+type Services = GitHub | Gh;
 
 /** Where one gh tool call runs. */
 interface GhCall {
@@ -99,7 +125,13 @@ const toGhError = (cause: unknown): Tool.Error => {
       error: cause,
     });
 
-  if (cause instanceof Graphql.ResponseError)
+  if (cause instanceof GitHubHttpError)
+    return new Tool.Error({
+      message: `GitHub ${cause.status} on ${cause.method} ${cause.url}: ${cause.message}${cause.documentationUrl === null ? "" : `\n${cause.documentationUrl}`}`,
+      error: cause,
+    });
+
+  if (cause instanceof GitHubGraphQLError)
     return new Tool.Error({
       message: cause.errors.map((entry) => entry.message).join("\n"),
       error: cause,
@@ -111,13 +143,48 @@ const toGhError = (cause: unknown): Tool.Error => {
       error: cause,
     });
 
+  if (cause instanceof GitHubTimeoutError)
+    return new Tool.Error({
+      message: `GitHub timed out after ${cause.timeoutMs}ms`,
+      error: cause,
+    });
+
   if (cause instanceof GhTimeoutError)
     return new Tool.Error({
       message: `gh timed out after ${cause.timeoutMs}ms`,
       error: cause,
     });
 
-  if (cause instanceof GhInvalidOptionsError || cause instanceof GhDecodeError)
+  if (cause instanceof GitHubNetworkError)
+    return new Tool.Error({
+      message: `Could not reach GitHub: ${String(cause.cause)}`,
+      error: cause,
+    });
+
+  if (cause instanceof GitHubFileError)
+    return new Tool.Error({
+      message: `Could not read ${cause.path}: ${String(cause.cause)}`,
+      error: cause,
+    });
+
+  if (cause instanceof GhOutputLimitError)
+    return new Tool.Error({
+      message: `gh printed more than ${cause.limitBytes} bytes`,
+      error: cause,
+    });
+
+  if (cause instanceof GhPlatformError)
+    return new Tool.Error({
+      message: `Could not run ${cause.executable}: ${String(cause.cause)}`,
+      error: cause,
+    });
+
+  if (
+    cause instanceof GitHubInvalidOptionsError ||
+    cause instanceof GitHubDecodeError ||
+    cause instanceof GhInvalidOptionsError ||
+    cause instanceof GhDecodeError
+  )
     return new Tool.Error({
       message: `${cause._tag}: ${String(cause.cause)}`,
       error: cause,
@@ -126,10 +193,15 @@ const toGhError = (cause: unknown): Tool.Error => {
   return toToolError(cause);
 };
 
+/** The session directory's repository, as gh sees it (its remotes and default). */
 const currentRepository = (cwd: string) =>
-  Repository.view(undefined, { cwd }).pipe(
-    Effect.map((repo) => repo.nameWithOwner),
-  );
+  Effect.flatMap(Effect.service(Gh), (gh) =>
+    gh.json(
+      ["repo", "view", "--json", "nameWithOwner"],
+      Schema.Struct({ nameWithOwner: Schema.String }),
+      { cwd },
+    ),
+  ).pipe(Effect.map((repo) => repo.nameWithOwner));
 
 const WithRepository = Schema.Struct({ repo: Schema.String });
 
@@ -237,7 +309,10 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
   ) => Effect.Effect<Classified, Tool.Error | Graphql.ParseError>;
   /** The permission resource after the tool id; the repository when unset. */
   readonly resource?: (input: S["Type"], repo: string) => string | undefined;
-  readonly run: (input: S["Type"], call: GhCall) => Effect.Effect<A, E, Gh>;
+  readonly run: (
+    input: S["Type"],
+    call: GhCall,
+  ) => Effect.Effect<A, E, Services>;
 }): ClientTool => {
   const text = withTextFiles(tool.input);
 
@@ -275,7 +350,9 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
                     : (given ??
                       (mode === "resolve"
                         ? yield* currentRepository(directory)
-                        : ""));
+                        : yield* currentRepository(directory).pipe(
+                            Effect.orElseSucceed(() => ""),
+                          )));
 
                 const classified =
                   tool.classify === undefined
@@ -307,7 +384,7 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
                     }),
                   ),
                 } satisfies PreparedCall;
-              }).pipe(Effect.provide(ghLayer), Effect.mapError(toGhError)),
+              }).pipe(Effect.provide(cliLayer), Effect.mapError(toGhError)),
             ),
           ),
         ),
@@ -330,6 +407,64 @@ const currentBranch = (cwd: string) =>
     Effect.map((branch) => branch.trim()),
     Effect.provide(NodeServices.layer),
   );
+
+/** The call's repository, or the session directory's when the tool left it for gh to pick. */
+const callRepository = (call: GhCall) =>
+  call.repo === "" ? currentRepository(call.cwd) : Effect.succeed(call.repo);
+
+/**
+ * A pull request's number or URL as the API takes it. A branch, or nothing for
+ * the session directory's current branch, becomes the number of that branch's
+ * newest pull request.
+ */
+const pullSelector = Effect.fn("gh.pullSelector")(function* (
+  selected: number | string | undefined,
+  call: GhCall,
+) {
+  if (Predicate.isNumber(selected)) return selected;
+
+  if (selected !== undefined && /^(?:\d+|https?:\/\/.+)$/.test(selected))
+    return selected;
+
+  const branch = selected ?? (yield* currentBranch(call.cwd));
+
+  if (branch === "")
+    return yield* new Tool.Error({
+      message:
+        "Pass a pull request number, URL or branch: the session directory has no branch checked out",
+    });
+
+  const found = yield* PullRequest.query({
+    repository: yield* callRepository(call),
+    fields: ["number"],
+    state: "all",
+    head: branch,
+    limit: 1,
+  });
+
+  const [pull] = found;
+
+  if (pull === undefined)
+    return yield* new Tool.Error({
+      message: `No pull request has ${branch} as its head branch`,
+    });
+
+  return pull.number;
+});
+
+/** The number a pull request selector from {@link pullSelector} ends in. */
+const pullNumber = (selected: number | string) =>
+  Predicate.isNumber(selected)
+    ? selected
+    : Number(/(\d+)\/?$/.exec(selected)?.[1]);
+
+/** Split reviewers into users and `OWNER/TEAM` team slugs, as the API takes them. */
+const reviewers = (names: readonly string[]) => ({
+  reviewers: names.filter((name) => !name.includes("/")),
+  team_reviewers: names.flatMap((name) =>
+    name.includes("/") ? [name.split("/").at(-1) ?? name] : [],
+  ),
+});
 
 /** The REST path and host of [HOST/]OWNER/REPO. */
 const restTarget = (repo: string) => {
@@ -389,6 +524,80 @@ const MergeAsync = Schema.Struct({
   }),
 });
 
+const MergeState = Schema.Struct({
+  repository: Schema.NullOr(
+    Schema.Struct({
+      pullRequest: Schema.NullOr(
+        Schema.Struct({
+          state: Schema.String,
+          mergedAt: Schema.NullOr(Schema.String),
+          mergeable: Schema.String,
+          mergeStateStatus: Schema.String,
+          isInMergeQueue: Schema.Boolean,
+          autoMergeRequest: Schema.NullOr(
+            Schema.Struct({
+              enabledAt: Schema.NullOr(Schema.String),
+              mergeMethod: Schema.String,
+            }),
+          ),
+        }),
+      ),
+    }),
+  ),
+});
+
+/**
+ * Report where a merge that GitHub refused with a 405 or 409 stands, from the
+ * pull request itself since the error carries only a message: merged, in the
+ * merge queue, or pending with auto-merge or a merge GitHub is still working
+ * on. Fails with the original error when nothing is pending.
+ */
+const pendingMerge = Effect.fn("gh.pendingMerge")(function* (
+  call: GhCall,
+  number: number,
+  error: GitHubHttpError,
+) {
+  const target = restTarget(call.repo);
+  const [owner = "", name = ""] = target.path.split("/");
+
+  const data = yield* Graphql.query(
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state mergedAt mergeable mergeStateStatus isInMergeQueue autoMergeRequest{enabledAt mergeMethod}}}}",
+    { owner, name, number },
+    MergeState,
+    target.hostname === undefined ? {} : { hostname: target.hostname },
+  ).pipe(Effect.catch(() => Effect.fail(error)));
+
+  const pull = data.repository?.pullRequest;
+
+  if (pull === null || pull === undefined) return yield* Effect.fail(error);
+
+  const status = (() => {
+    if (pull.state === "MERGED") return "merged";
+
+    if (pull.isInMergeQueue) return "enqueued";
+
+    if (
+      pull.autoMergeRequest !== null ||
+      /pending|in progress/i.test(error.message)
+    )
+      return "pending";
+
+    return undefined;
+  })();
+
+  if (status === undefined) return yield* Effect.fail(error);
+
+  return {
+    status,
+    alreadyPending: status === "pending",
+    message: error.message,
+    state: pull.state,
+    mergeable: pull.mergeable,
+    mergeStateStatus: pull.mergeStateStatus,
+    autoMergeRequest: pull.autoMergeRequest,
+  };
+});
+
 /**
  * Merge a stacked pull request through the asynchronous merge API, the only
  * way GitHub merges one. It merges every open pull request below it too, so
@@ -406,7 +615,6 @@ const mergeStacked = Effect.fn("gh.mergeStacked")(function* (
   call: GhCall,
   stack: typeof PullStack.Type,
 ) {
-  const options = { cwd: call.cwd };
   const target = restTarget(call.repo);
 
   if (input.auto)
@@ -421,7 +629,6 @@ const mergeStacked = Effect.fn("gh.mergeStacked")(function* (
       endpoint: `repos/${target.path}/pulls`,
       method: "GET",
       query: { state: "open", per_page: 100 },
-      options,
       ...(target.hostname !== undefined && { hostname: target.hostname }),
     },
     Schema.Array(StackedPull),
@@ -452,13 +659,12 @@ const mergeStacked = Effect.fn("gh.mergeStacked")(function* (
     Api.json(
       repoRequest(call.repo, `/pulls/${input.number}/merge-async/${uuid}`, {
         method: "GET",
-        options,
       }),
       MergeAsync,
     );
 
-  // A 409 means a merge is already pending for it; gh still prints the body.
-  const requested = yield* Api.json(
+  // A 409 can mean a merge is already pending. The error has no body to poll, so ask the pull request.
+  const response = yield* Api.json(
     repoRequest(call.repo, `/pulls/${input.number}/merge-async`, {
       method: "PUT",
       body: {
@@ -466,20 +672,22 @@ const mergeStacked = Effect.fn("gh.mergeStacked")(function* (
         merge_method: input.method,
         merge_action: "default",
       },
-      options,
     }),
     MergeAsync,
   ).pipe(
-    Effect.catchTag("GhCommandError", (error) =>
-      Schema.decodeUnknownEffect(Schema.fromJsonString(MergeAsync))(
-        error.stdout,
-      ).pipe(
-        Effect.map((result) => ({ ...result, alreadyPending: true })),
-        Effect.catch(() => Effect.fail(error)),
-      ),
+    Effect.map((requested) => ({ requested })),
+    Effect.catchTag("GitHubHttpError", (error) =>
+      error.status === 409
+        ? Effect.map(pendingMerge(call, input.number, error), (pending) => ({
+            pending,
+          }))
+        : Effect.fail(error),
     ),
   );
 
+  if ("pending" in response) return { ...response.pending, downstack };
+
+  const { requested } = response;
   const { uuid } = requested.details;
 
   const result =
@@ -500,18 +708,9 @@ const mergeStacked = Effect.fn("gh.mergeStacked")(function* (
     }),
     ...(result.details.sha !== undefined && { sha: result.details.sha }),
     ...(result.status === "pending" && { uuid }),
-    ...("alreadyPending" in requested && {
-      note: "A merge was already pending for this pull request, so this reports that one.",
-    }),
     downstack,
   };
 });
-
-const flag = (name: string, value: string | undefined) =>
-  value === undefined ? [] : [`--${name}=${value}`];
-
-const flags = (name: string, values: readonly string[] | undefined) =>
-  (values ?? []).map((value) => `--${name}=${value}`);
 
 const repo = Schema.optionalKey(Schema.String).annotate({
   description:
@@ -560,12 +759,9 @@ const uploadRepository = Schema.optionalKey(Schema.String).annotate({
 type AttachmentList = typeof Attachments.Type | undefined;
 
 /** Where attachments for a post in `repo` go: the repository itself when you can push to it, otherwise your fork. */
-const uploadTarget = Effect.fn("gh.uploadTarget")(function* (
-  repo: string,
-  cwd: string,
-) {
+const uploadTarget = Effect.fn("gh.uploadTarget")(function* (repo: string) {
   const target = yield* Api.json(
-    { endpoint: `repos/${repo}`, method: "GET", options: { cwd } },
+    repoRequest(repo, "", { method: "GET" }),
     Schema.Struct({
       name: Schema.String,
       private: Schema.Boolean,
@@ -576,7 +772,7 @@ const uploadTarget = Effect.fn("gh.uploadTarget")(function* (
   if (target.permissions?.push === true || target.private) return repo;
 
   const user = yield* Api.json(
-    { endpoint: "user", method: "GET", options: { cwd } },
+    { endpoint: "user", method: "GET" },
     Schema.Struct({ login: Schema.String }),
   );
 
@@ -585,14 +781,6 @@ const uploadTarget = Effect.fn("gh.uploadTarget")(function* (
 
 const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-const markdownLink = (path: string, alt: string, url: string) => {
-  const type = Attachment.contentType(path);
-
-  if (type.startsWith("image/")) return `![${alt}](${url})`;
-
-  return type.startsWith("video/") ? url : `[${alt}](${url})`;
-};
 
 /**
  * Upload attachments and swap each local path in the texts for its URL. Files no text references
@@ -608,18 +796,15 @@ const attach = Effect.fn("gh.attach")(function* (
 
   const target =
     upload ??
-    (yield* uploadTarget(
-      call.repo || (yield* currentRepository(call.cwd)),
-      call.cwd,
-    ));
+    (yield* uploadTarget(call.repo || (yield* currentRepository(call.cwd))));
 
   const result = [...texts];
 
   for (const file of attachments) {
-    const url = yield* Attachment.upload(
-      { repository: target, path: file.path },
-      { cwd: call.cwd },
-    );
+    const url = yield* Attachment.upload({
+      repository: target,
+      path: resolve(call.cwd, file.path),
+    });
 
     const pattern = new RegExp(
       `(?:\\./)?${escapeRegExp(file.path.replace(/^\.\//, ""))}`,
@@ -635,7 +820,7 @@ const attach = Effect.fn("gh.attach")(function* (
         result[index] = text.replace(pattern, url);
     } else {
       result[0] =
-        `${result[0] ?? ""}\n\n${markdownLink(file.path, file.alt, url)}`.trimStart();
+        `${result[0] ?? ""}\n\n${Attachment.markdownLink(file.path, file.alt, url)}`.trimStart();
     }
   }
 
@@ -652,12 +837,11 @@ const attachOne = (
     Effect.map((texts) => texts[0] ?? text),
   );
 
-const postComment = (repo: string, issue: number, text: string, cwd: string) =>
+const postComment = (repo: string, issue: number, text: string) =>
   Api.json(
     repoRequest(repo, `/issues/${issue}/comments`, {
       method: "POST",
       body: { body: text },
-      options: { cwd },
     }),
     Schema.Struct({ id: Schema.Int, html_url: Schema.String }),
   ).pipe(Effect.map((comment) => ({ id: comment.id, url: comment.html_url })));
@@ -753,12 +937,6 @@ const issueType = Schema.optionalKey(Schema.String).annotate({
   description:
     "The issue type by name, such as Bug, where the repository's organisation has issue types",
 });
-
-/** Every `--<name>=<value>` flag for a list of issue references. */
-const issueFlags = (
-  name: string,
-  values: readonly (number | string)[] | undefined,
-) => flags(name, values?.map(String));
 
 const artifactNumber = Schema.Int.annotate({
   description: "The artifact's number on the issue, from issue_artifact_list",
@@ -1229,8 +1407,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "local",
     input: Schema.Struct({ repo }),
-    run: (_, call) =>
-      Repository.view(call.repo || undefined, { cwd: call.cwd }),
+    run: (_, call) => Repository.view(call.repo),
   }),
   ghTool({
     name: "pr_view",
@@ -1241,13 +1418,14 @@ export const tools: readonly ClientTool[] = [
     repo: "local",
     input: Schema.Struct({ repo, number: Schema.optionalKey(selector) }),
     run: (input, call) =>
-      PullRequest.get(
-        {
-          repository: call.repo || undefined,
-          selector: input.number,
-          fields: prViewFields,
-        },
-        { cwd: call.cwd },
+      pullSelector(input.number, call).pipe(
+        Effect.flatMap((selected) =>
+          PullRequest.get({
+            repository: call.repo,
+            selector: selected,
+            fields: prViewFields,
+          }),
+        ),
       ),
   }),
   ghTool({
@@ -1273,10 +1451,11 @@ export const tools: readonly ClientTool[] = [
       }),
     }),
     run: ({ ...input }, call) =>
-      PullRequest.query(
-        { ...input, repository: call.repo || undefined, fields: prListFields },
-        { cwd: call.cwd },
-      ),
+      PullRequest.query({
+        ...input,
+        repository: call.repo,
+        fields: prListFields,
+      }),
   }),
   ghTool({
     name: "pr_checks",
@@ -1291,11 +1470,14 @@ export const tools: readonly ClientTool[] = [
       }),
     }),
     run: (input, call) =>
-      PullRequest.checks(input.number, {
-        repository: call.repo,
-        required: input.required,
-        cwd: call.cwd,
-      }),
+      pullSelector(input.number, call).pipe(
+        Effect.flatMap((selected) =>
+          PullRequest.checks(selected, {
+            repository: call.repo,
+            required: input.required,
+          }),
+        ),
+      ),
   }),
   ghTool({
     name: "pr_diff",
@@ -1303,7 +1485,11 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, number: selector }),
     run: (input, call) =>
-      PullRequest.diff(input.number, { repository: call.repo, cwd: call.cwd }),
+      pullSelector(input.number, call).pipe(
+        Effect.flatMap((selected) =>
+          PullRequest.diff(selected, { repository: call.repo }),
+        ),
+      ),
   }),
   ghTool({
     name: "pr_reviews",
@@ -1312,7 +1498,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, number: number("pull request") }),
     run: (input, call) =>
-      Review.list({ repo: call.repo, number: input.number }, { cwd: call.cwd }),
+      Review.list({ repo: call.repo, number: input.number }),
   }),
   ghTool({
     name: "pr_review_threads",
@@ -1325,8 +1511,7 @@ export const tools: readonly ClientTool[] = [
       number: number("pull request"),
       unresolvedOnly: Schema.optionalKey(Schema.Boolean),
     }),
-    run: (input, call) =>
-      Review.threads({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Review.threads({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "pr_comments",
@@ -1335,10 +1520,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, number: number("pull request") }),
     run: (input, call) =>
-      Comment.list(
-        { repo: call.repo, number: input.number },
-        { cwd: call.cwd },
-      ),
+      Comment.list({ repo: call.repo, number: input.number }),
   }),
   ghTool({
     name: "issue_view",
@@ -1353,11 +1535,7 @@ export const tools: readonly ClientTool[] = [
       }),
     }),
     run: (input, call) =>
-      Issue.get(
-        input.number,
-        { repo: call.repo || undefined, fields: issueViewFields },
-        { cwd: call.cwd },
-      ),
+      Issue.get(input.number, { repo: call.repo, fields: issueViewFields }),
   }),
   ghTool({
     name: "issue_list",
@@ -1376,10 +1554,7 @@ export const tools: readonly ClientTool[] = [
       type: issueType,
     }),
     run: ({ ...input }, call) =>
-      Issue.query(
-        { ...input, repo: call.repo || undefined, fields: issueListFields },
-        { cwd: call.cwd },
-      ),
+      Issue.query({ ...input, repo: call.repo, fields: issueListFields }),
   }),
   ghTool({
     name: "issue_comments",
@@ -1388,10 +1563,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, number: number("issue") }),
     run: (input, call) =>
-      Comment.list(
-        { repo: call.repo, number: input.number },
-        { cwd: call.cwd },
-      ),
+      Comment.list({ repo: call.repo, number: input.number }),
   }),
   ghTool({
     name: "issue_artifact_list",
@@ -1407,11 +1579,9 @@ export const tools: readonly ClientTool[] = [
       limit: Schema.optionalKey(Schema.Int),
     }),
     run: ({ number: issue, ...options }, call) =>
-      IssueArtifact.list(
-        issue,
-        { ...options, repo: call.repo },
-        { cwd: call.cwd },
-      ).pipe(Effect.map((artifacts) => artifacts.map(withoutHtml))),
+      IssueArtifact.list(issue, { ...options, repo: call.repo }).pipe(
+        Effect.map((artifacts) => artifacts.map(withoutHtml)),
+      ),
   }),
   ghTool({
     name: "issue_artifact_view",
@@ -1424,12 +1594,9 @@ export const tools: readonly ClientTool[] = [
       artifact: artifactNumber,
     }),
     run: (input, call) =>
-      IssueArtifact.view(
-        input.number,
-        input.artifact,
-        { repo: call.repo },
-        { cwd: call.cwd },
-      ).pipe(
+      IssueArtifact.view(input.number, input.artifact, {
+        repo: call.repo,
+      }).pipe(
         Effect.map((artifact) => ({
           ...withoutHtml(artifact),
           versions: artifact.versions.map(withoutHtml),
@@ -1443,10 +1610,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, number: number("discussion") }),
     run: (input, call) =>
-      Discussion.view(
-        { repo: call.repo, number: input.number },
-        { cwd: call.cwd },
-      ),
+      Discussion.view({ repo: call.repo, number: input.number }),
   }),
   ghTool({
     name: "discussion_list",
@@ -1458,8 +1622,7 @@ export const tools: readonly ClientTool[] = [
       state: Schema.optionalKey(Schema.Literals(["open", "closed", "all"])),
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      Discussion.list({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Discussion.list({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "discussion_comments",
@@ -1468,10 +1631,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, number: number("discussion") }),
     run: (input, call) =>
-      Discussion.comments(
-        { repo: call.repo, number: input.number },
-        { cwd: call.cwd },
-      ),
+      Discussion.comments({ repo: call.repo, number: input.number }),
   }),
   ghTool({
     name: "release_view",
@@ -1481,10 +1641,7 @@ export const tools: readonly ClientTool[] = [
     repo: "local",
     input: Schema.Struct({ repo, tag: Schema.optionalKey(Schema.String) }),
     run: (input, call) =>
-      Release.view(
-        { repo: call.repo || undefined, tag: input.tag, fields: releaseFields },
-        { cwd: call.cwd },
-      ),
+      Release.view({ repo: call.repo, tag: input.tag, fields: releaseFields }),
   }),
   ghTool({
     name: "release_list",
@@ -1493,17 +1650,17 @@ export const tools: readonly ClientTool[] = [
     repo: "local",
     input: Schema.Struct({ repo, limit: Schema.optionalKey(Schema.Int) }),
     run: (input, call) =>
-      withGh((gh) =>
-        gh.json(
-          [
-            "release",
-            "list",
-            "--json=tagName,name,isDraft,isPrerelease,isLatest,publishedAt",
-            `--limit=${input.limit ?? 30}`,
-            ...(call.repo ? [`--repo=${call.repo}`] : []),
-          ],
-          Schema.Unknown,
-          { cwd: call.cwd },
+      callRepository(call).pipe(
+        Effect.flatMap((repo) =>
+          Release.list({
+            repo,
+            ...(input.limit !== undefined && { limit: input.limit }),
+          }),
+        ),
+        Effect.map((releases) =>
+          releases.map((release) =>
+            Struct.omit(release, ["isImmutable", "createdAt"]),
+          ),
         ),
       ),
   }),
@@ -1522,7 +1679,7 @@ export const tools: readonly ClientTool[] = [
       filename: Schema.optionalKey(Schema.String),
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) => Search.code(input, { cwd: call.cwd }),
+    run: (input) => Search.code(input),
   }),
   ghTool({
     name: "rate_limit",
@@ -1531,9 +1688,9 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({}),
-    run: (_, call) =>
+    run: () =>
       Api.json(
-        { endpoint: "rate_limit", method: "GET", options: { cwd: call.cwd } },
+        { endpoint: "rate_limit", method: "GET" },
         Schema.Struct({
           resources: Schema.Record(Schema.String, Schema.Unknown),
         }),
@@ -1563,29 +1720,11 @@ export const tools: readonly ClientTool[] = [
       language: Schema.optionalKey(Schema.String),
       topic: Schema.optionalKey(Schema.String),
     }),
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.json(
-          [
-            "repo",
-            "list",
-            ...(input.owner === undefined ? [] : [input.owner]),
-            "--json=nameWithOwner,description,url,visibility,isArchived,isFork,defaultBranchRef,pushedAt",
-            `--limit=${input.limit ?? 30}`,
-            ...flag("visibility", input.visibility),
-            ...(input.archived === undefined
-              ? []
-              : [input.archived ? "--archived" : "--no-archived"]),
-            ...(input.fork === undefined
-              ? []
-              : [input.fork ? "--fork" : "--source"]),
-            ...flag("language", input.language),
-            ...flag("topic", input.topic),
-          ],
-          Schema.Unknown,
-          { cwd: call.cwd },
-        ),
-      ),
+    run: ({ topic, ...input }) =>
+      Repository.list({
+        ...input,
+        ...(topic !== undefined && { topics: [topic] }),
+      }),
   }),
   ghTool({
     name: "repo_read_file",
@@ -1610,7 +1749,6 @@ export const tools: readonly ClientTool[] = [
             method: "GET",
             headers: { Accept: "application/vnd.github.raw" },
             query: input.ref === undefined ? {} : { ref: input.ref },
-            options: { cwd: call.cwd },
           },
         ),
       ),
@@ -1629,10 +1767,7 @@ export const tools: readonly ClientTool[] = [
       }),
     }),
     run: (input, call) =>
-      Label.list(
-        { ...input, repo: call.repo, limit: input.limit ?? 100 },
-        { cwd: call.cwd },
-      ),
+      Label.list({ ...input, repo: call.repo, limit: input.limit ?? 100 }),
   }),
   ghTool({
     name: "workflow_list",
@@ -1646,19 +1781,10 @@ export const tools: readonly ClientTool[] = [
       }),
     }),
     run: (input, call) =>
-      withGh((gh) =>
-        gh.json(
-          [
-            "workflow",
-            "list",
-            `--repo=${call.repo}`,
-            "--json=id,name,path,state",
-            ...(input.all ? ["--all"] : []),
-          ],
-          Schema.Unknown,
-          { cwd: call.cwd },
-        ),
-      ),
+      Workflow.listWorkflows({
+        repo: call.repo,
+        ...(input.all !== undefined && { all: input.all }),
+      }),
   }),
   ghTool({
     name: "run_download",
@@ -1697,10 +1823,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     input: Schema.Struct({ repo, app: secretApp }),
     run: (input, call) =>
-      Secret.list(
-        { repo: call.repo, app: input.app ?? "actions" },
-        { cwd: call.cwd },
-      ),
+      Secret.list({ repo: call.repo, app: input.app ?? "actions" }),
   }),
   ghTool({
     name: "secret_set",
@@ -1715,7 +1838,7 @@ export const tools: readonly ClientTool[] = [
     }),
     resource: (input, repo) => `${repo} ${input.name}`,
     run: (input, call) =>
-      Secret.set(
+      CliSecret.set(
         {
           repo: call.repo,
           app: input.app ?? "actions",
@@ -1732,18 +1855,18 @@ export const tools: readonly ClientTool[] = [
     input: Schema.Struct({ repo, app: secretApp, name: Schema.String }),
     resource: (input, repo) => `${repo} ${input.name}`,
     run: (input, call) =>
-      Secret.remove(
-        { repo: call.repo, app: input.app ?? "actions", name: input.name },
-        { cwd: call.cwd },
-      ),
+      Secret.remove({
+        repo: call.repo,
+        app: input.app ?? "actions",
+        name: input.name,
+      }),
   }),
   ghTool({
     name: "variable_list",
     description: "List a repository's Actions variables with their values.",
     access: "read",
     input: Schema.Struct({ repo }),
-    run: (_input, call) =>
-      Variable.list({ repo: call.repo }, { cwd: call.cwd }),
+    run: (_input, call) => Variable.list({ repo: call.repo }),
   }),
   ghTool({
     name: "variable_set",
@@ -1752,10 +1875,7 @@ export const tools: readonly ClientTool[] = [
     input: Schema.Struct({ repo, name: Schema.String, value: Schema.String }),
     resource: (input, repo) => `${repo} ${input.name}`,
     run: (input, call) =>
-      Variable.set(
-        { repo: call.repo, name: input.name, value: input.value },
-        { cwd: call.cwd },
-      ),
+      Variable.set({ repo: call.repo, name: input.name, value: input.value }),
   }),
   ghTool({
     name: "variable_delete",
@@ -1764,7 +1884,7 @@ export const tools: readonly ClientTool[] = [
     input: Schema.Struct({ repo, name: Schema.String }),
     resource: (input, repo) => `${repo} ${input.name}`,
     run: (input, call) =>
-      Variable.remove({ repo: call.repo, name: input.name }, { cwd: call.cwd }),
+      Variable.remove({ repo: call.repo, name: input.name }),
   }),
   ghTool({
     name: "cache_list",
@@ -1781,8 +1901,7 @@ export const tools: readonly ClientTool[] = [
       }),
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      Cache.list({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Cache.list({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "cache_delete",
@@ -1799,33 +1918,47 @@ export const tools: readonly ClientTool[] = [
     resource: (input, repo) =>
       `${repo} ${input.all ? "--all" : (input.cache ?? "")}`,
     run: (input, call) =>
-      input.all === true
-        ? Cache.remove({ repo: call.repo, all: true }, { cwd: call.cwd })
-        : input.cache === undefined
-          ? Effect.fail(
-              new GhInvalidOptionsError({
-                cause: new Error("Pass cache or all"),
-              }),
-            )
-          : Cache.remove(
-              /^\d+$/.test(input.cache)
-                ? { repo: call.repo, id: Number(input.cache) }
-                : { repo: call.repo, key: input.cache },
-              { cwd: call.cwd },
-            ),
+      Effect.gen(function* () {
+        if (input.all === true)
+          return yield* Cache.remove({ repo: call.repo, all: true });
+
+        if (input.cache === undefined)
+          return yield* new Tool.Error({ message: "Pass cache or all" });
+
+        return yield* Cache.remove(
+          /^\d+$/.test(input.cache)
+            ? { repo: call.repo, id: Number(input.cache) }
+            : { repo: call.repo, key: input.cache },
+        );
+      }),
   }),
   ghTool({
     name: "auth_status",
     description:
-      "The accounts gh is signed in to, per host: login, token source, scopes and git protocol.",
+      "The account the API token belongs to, per host: login and scopes. The token source and git protocol aren't known to the API.",
     access: "read",
     repo: "none",
     input: Schema.Struct({}),
-    run: (_input, call) =>
-      withGh((gh) =>
-        gh.json(["auth", "status", "--json=hosts"], Schema.Unknown, {
-          cwd: call.cwd,
-        }),
+    run: () =>
+      Api.json(
+        { endpoint: "user", method: "GET" },
+        Schema.Struct({ login: Schema.String }),
+      ).pipe(
+        Effect.flatMap((user) =>
+          Effect.map(Auth.scopes(), (scopes) => ({
+            hosts: {
+              "github.com": [
+                {
+                  state: "success",
+                  active: true,
+                  host: "github.com",
+                  login: user.login,
+                  scopes: Option.getOrElse(scopes, () => []).join(", "),
+                },
+              ],
+            },
+          })),
+        ),
       ),
   }),
   ghTool({
@@ -1846,24 +1979,11 @@ export const tools: readonly ClientTool[] = [
       state: Schema.optionalKey(Schema.Literals(["open", "closed"])),
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.json(
-          [
-            "search",
-            input.type ?? "issues",
-            "--json=number,title,url,state,repository,author,labels,updatedAt",
-            `--limit=${input.limit ?? 30}`,
-            ...flag("owner", input.owner),
-            ...flag("repo", input.repo),
-            ...flag("state", input.state),
-            "--",
-            input.query,
-          ],
-          Schema.Unknown,
-          { cwd: call.cwd },
-        ),
-      ),
+    run: ({ type, owner, ...input }) =>
+      (type === "prs" ? Search.prs : Search.issues)({
+        ...input,
+        ...(owner !== undefined && { owner: [owner] }),
+      }),
   }),
   ghTool({
     name: "search_repos",
@@ -1876,22 +1996,11 @@ export const tools: readonly ClientTool[] = [
       owner: Schema.optionalKey(Schema.String),
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.json(
-          [
-            "search",
-            "repos",
-            "--json=fullName,description,url,visibility,isArchived,stargazersCount,updatedAt",
-            `--limit=${input.limit ?? 30}`,
-            ...flag("owner", input.owner),
-            "--",
-            input.query,
-          ],
-          Schema.Unknown,
-          { cwd: call.cwd },
-        ),
-      ),
+    run: ({ owner, ...input }) =>
+      Search.repos({
+        ...input,
+        ...(owner !== undefined && { owner: [owner] }),
+      }),
   }),
   ghTool({
     name: "search_commits",
@@ -1911,15 +2020,12 @@ export const tools: readonly ClientTool[] = [
       hash: Schema.optionalKey(Schema.String),
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      Search.commits(
-        {
-          ...input,
-          owner: input.owner === undefined ? [] : [input.owner],
-          limit: input.limit ?? 30,
-        },
-        { cwd: call.cwd },
-      ),
+    run: (input) =>
+      Search.commits({
+        ...input,
+        owner: input.owner === undefined ? [] : [input.owner],
+        limit: input.limit ?? 30,
+      }),
   }),
   ghTool({
     name: "run_list",
@@ -1936,8 +2042,7 @@ export const tools: readonly ClientTool[] = [
       }),
       status: Schema.optionalKey(runStatus),
     }),
-    run: (input, call) =>
-      Workflow.list({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Workflow.list({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "run_view",
@@ -1949,8 +2054,7 @@ export const tools: readonly ClientTool[] = [
       runId: Schema.Int,
       attempt: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      Workflow.view({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Workflow.view({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "run_jobs",
@@ -1962,8 +2066,7 @@ export const tools: readonly ClientTool[] = [
       runId: Schema.Int,
       attempt: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) =>
-      Workflow.jobs({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Workflow.jobs({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "run_logs",
@@ -1979,8 +2082,7 @@ export const tools: readonly ClientTool[] = [
         description: "The job's ID from run_jobs",
       }),
     }),
-    run: (input, call) =>
-      Workflow.logs({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Workflow.logs({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "pr_create",
@@ -2005,8 +2107,7 @@ export const tools: readonly ClientTool[] = [
 
         const base =
           input.base ??
-          (yield* Repository.view(call.repo, { cwd: call.cwd }))
-            .defaultBranchRef?.name ??
+          (yield* Repository.view(call.repo)).defaultBranchRef?.name ??
           "main";
 
         const text = yield* attachOne(
@@ -2016,25 +2117,21 @@ export const tools: readonly ClientTool[] = [
           input.uploadRepository,
         );
 
-        const created = yield* PullRequest.create(
-          {
-            repository: call.repo,
-            base,
-            head,
-            title: input.title,
-            body: text,
-            assignees: input.assignees,
-            draft: input.draft,
-          },
-          { cwd: call.cwd },
-        );
+        const created = yield* PullRequest.create({
+          repository: call.repo,
+          base,
+          head,
+          title: input.title,
+          body: text,
+          assignees: input.assignees,
+          draft: input.draft,
+        });
 
         if (input.labels !== undefined && input.labels.length > 0)
-          yield* PullRequest.edit(
-            created.url,
-            { repository: call.repo, addLabels: input.labels },
-            { cwd: call.cwd },
-          );
+          yield* PullRequest.edit(created.url, {
+            repository: call.repo,
+            addLabels: input.labels,
+          });
 
         return {
           number: Number(created.url.split("/").at(-1)),
@@ -2076,27 +2173,68 @@ export const tools: readonly ClientTool[] = [
             ? undefined
             : yield* attachOne(input.body, attachments, call, upload);
 
-        const changes = [
-          ...flag("title", input.title),
-          ...flag("body", text),
-          ...flag("base", input.base),
-          ...flags("add-label", input.addLabels),
-          ...flags("remove-label", input.removeLabels),
-          ...flags("add-assignee", input.addAssignees),
-          ...flags("remove-assignee", input.removeAssignees),
-          ...flags("add-reviewer", input.addReviewers),
-          ...flags("remove-reviewer", input.removeReviewers),
-        ];
+        const changed = [
+          input.title,
+          text,
+          input.base,
+          input.addLabels,
+          input.removeLabels,
+          input.addAssignees,
+          input.removeAssignees,
+          input.addReviewers,
+          input.removeReviewers,
+        ].some((value) => value !== undefined);
 
-        if (changes.length === 0)
+        if (!changed)
           return yield* new Tool.Error({ message: "Nothing to change" });
 
-        yield* withGh((gh) =>
-          gh.execute(
-            ["pr", "edit", `--repo=${call.repo}`, ...changes, "--", String(pr)],
-            { cwd: call.cwd },
-          ),
-        );
+        const selected = yield* pullSelector(pr, call);
+        const number = pullNumber(selected);
+
+        yield* PullRequest.edit(selected, {
+          repository: call.repo,
+          ...(input.title !== undefined && { title: input.title }),
+          ...(text !== undefined && { body: text }),
+          ...(input.addAssignees !== undefined && {
+            addAssignees: input.addAssignees,
+          }),
+          ...(input.addLabels !== undefined && { addLabels: input.addLabels }),
+          ...(input.removeLabels !== undefined && {
+            removeLabels: input.removeLabels,
+          }),
+        });
+
+        if (input.base !== undefined)
+          yield* Api.empty(
+            repoRequest(call.repo, `/pulls/${number}`, {
+              method: "PATCH",
+              body: { base: input.base },
+            }),
+          );
+
+        if (input.removeAssignees !== undefined)
+          yield* Api.empty(
+            repoRequest(call.repo, `/issues/${number}/assignees`, {
+              method: "DELETE",
+              body: { assignees: [...input.removeAssignees] },
+            }),
+          );
+
+        if (input.addReviewers !== undefined)
+          yield* Api.empty(
+            repoRequest(call.repo, `/pulls/${number}/requested_reviewers`, {
+              method: "POST",
+              body: reviewers(input.addReviewers),
+            }),
+          );
+
+        if (input.removeReviewers !== undefined)
+          yield* Api.empty(
+            repoRequest(call.repo, `/pulls/${number}/requested_reviewers`, {
+              method: "DELETE",
+              body: reviewers(input.removeReviewers),
+            }),
+          );
       }),
   }),
   ghTool({
@@ -2113,19 +2251,14 @@ export const tools: readonly ClientTool[] = [
     }),
     resource: (input, repo) => `${repo}${input.draft ? " draft" : ""}`,
     run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "pr",
-            "ready",
-            `--repo=${call.repo}`,
-            ...(input.draft ? ["--undo"] : []),
-            "--",
-            String(input.number),
-          ],
-          { cwd: call.cwd },
+      pullSelector(input.number, call).pipe(
+        Effect.flatMap((selected) =>
+          PullRequest.ready(selected, {
+            repository: call.repo,
+            ...(input.draft && { undo: true }),
+          }),
         ),
-      ).pipe(Effect.asVoid),
+      ),
   }),
   ghTool({
     name: "pr_close",
@@ -2139,20 +2272,15 @@ export const tools: readonly ClientTool[] = [
       deleteBranch: Schema.optionalKey(Schema.Boolean),
     }),
     run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "pr",
-            "close",
-            `--repo=${call.repo}`,
-            ...flag("comment", input.comment),
-            ...(input.deleteBranch ? ["--delete-branch"] : []),
-            "--",
-            String(input.number),
-          ],
-          { cwd: call.cwd },
+      pullSelector(input.number, call).pipe(
+        Effect.flatMap((selected) =>
+          PullRequest.close(selected, {
+            repository: call.repo,
+            ...(input.comment !== undefined && { comment: input.comment }),
+            ...(input.deleteBranch && { deleteBranch: true }),
+          }),
         ),
-      ).pipe(Effect.asVoid),
+      ),
   }),
   ghTool({
     name: "pr_reopen",
@@ -2164,19 +2292,14 @@ export const tools: readonly ClientTool[] = [
       comment: Schema.optionalKey(Schema.String),
     }),
     run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "pr",
-            "reopen",
-            `--repo=${call.repo}`,
-            ...flag("comment", input.comment),
-            "--",
-            String(input.number),
-          ],
-          { cwd: call.cwd },
+      pullSelector(input.number, call).pipe(
+        Effect.flatMap((selected) =>
+          PullRequest.reopen(selected, {
+            repository: call.repo,
+            ...(input.comment !== undefined && { comment: input.comment }),
+          }),
         ),
-      ).pipe(Effect.asVoid),
+      ),
   }),
   ghTool({
     name: "pr_checkout",
@@ -2196,7 +2319,7 @@ export const tools: readonly ClientTool[] = [
     }),
     resource: (input) => `${input.directory} ${input.number}`,
     run: (input) =>
-      PullRequest.checkout(
+      CliPullRequest.checkout(
         input.number,
         input.branch === undefined ? {} : { branch: input.branch },
         {
@@ -2223,9 +2346,7 @@ export const tools: readonly ClientTool[] = [
         call,
         input.uploadRepository,
       ).pipe(
-        Effect.flatMap((text) =>
-          postComment(call.repo, input.number, text, call.cwd),
-        ),
+        Effect.flatMap((text) => postComment(call.repo, input.number, text)),
       ),
   }),
   ghTool({
@@ -2248,14 +2369,11 @@ export const tools: readonly ClientTool[] = [
     }),
     run: (input, call) =>
       Effect.gen(function* () {
-        const current = yield* PullRequest.get(
-          {
-            repository: call.repo,
-            selector: input.number,
-            fields: ["headRefOid"],
-          },
-          { cwd: call.cwd },
-        );
+        const current = yield* PullRequest.get({
+          repository: call.repo,
+          selector: input.number,
+          fields: ["headRefOid"],
+        });
 
         if (current.headRefOid !== input.headSha)
           return yield* new Tool.Error({
@@ -2290,7 +2408,6 @@ export const tools: readonly ClientTool[] = [
                   body: bodies[index] ?? comment.body,
                 })),
               },
-          { cwd: call.cwd },
         );
       }),
   }),
@@ -2320,37 +2437,50 @@ export const tools: readonly ClientTool[] = [
         const pull = yield* Api.json(
           repoRequest(call.repo, `/pulls/${input.number}`, {
             method: "GET",
-            options: { cwd: call.cwd },
           }),
-          StackedPull,
+          Schema.Struct({ ...StackedPull.fields, node_id: Schema.String }),
         );
 
         if (pull.stack) return yield* mergeStacked(input, call, pull.stack);
 
-        yield* withGh((gh) =>
-          gh.execute(
-            [
-              "pr",
-              "merge",
-              `--repo=${call.repo}`,
-              `--${input.method}`,
-              `--match-head-commit=${input.headSha}`,
-              ...(input.auto ? ["--auto"] : []),
-              "--",
-              String(input.number),
-            ],
-            { cwd: call.cwd },
+        const target = restTarget(call.repo);
+
+        const merge = input.auto
+          ? Graphql.query(
+              "mutation($id:ID!,$method:PullRequestMergeMethod!,$sha:GitObjectID){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method,expectedHeadOid:$sha}){clientMutationId}}",
+              {
+                id: pull.node_id,
+                method: input.method.toUpperCase(),
+                sha: input.headSha,
+              },
+              Schema.Unknown,
+              target.hostname === undefined
+                ? {}
+                : { hostname: target.hostname },
+            )
+          : Api.empty(
+              repoRequest(call.repo, `/pulls/${input.number}/merge`, {
+                method: "PUT",
+                body: { merge_method: input.method, sha: input.headSha },
+              }),
+            );
+
+        const refused = yield* merge.pipe(
+          Effect.as(undefined),
+          Effect.catchTag("GitHubHttpError", (error) =>
+            error.status === 405 || error.status === 409
+              ? pendingMerge(call, input.number, error)
+              : Effect.fail(error),
           ),
         );
 
-        return yield* PullRequest.get(
-          {
-            repository: call.repo,
-            selector: input.number,
-            fields: ["state", "mergedAt", "autoMergeRequest", "url"],
-          },
-          { cwd: call.cwd },
-        );
+        if (refused !== undefined) return refused;
+
+        return yield* PullRequest.get({
+          repository: call.repo,
+          selector: input.number,
+          fields: ["state", "mergedAt", "autoMergeRequest", "url"],
+        });
       }),
   }),
   ghTool({
@@ -2376,10 +2506,7 @@ export const tools: readonly ClientTool[] = [
         input.uploadRepository,
       ).pipe(
         Effect.flatMap((text) =>
-          Review.reply(
-            { threadId: input.threadId, body: text },
-            { cwd: call.cwd },
-          ),
+          Review.reply({ threadId: input.threadId, body: text }),
         ),
       ),
   }),
@@ -2389,8 +2516,7 @@ export const tools: readonly ClientTool[] = [
     access: "write",
     repo: "none",
     input: Schema.Struct({ threadId: Schema.String }),
-    run: (input, call) =>
-      Review.resolve({ threadId: input.threadId }, { cwd: call.cwd }),
+    run: (input) => Review.resolve({ threadId: input.threadId }),
   }),
   ghTool({
     name: "review_thread_unresolve",
@@ -2398,8 +2524,7 @@ export const tools: readonly ClientTool[] = [
     access: "write",
     repo: "none",
     input: Schema.Struct({ threadId: Schema.String }),
-    run: (input, call) =>
-      Review.unresolve({ threadId: input.threadId }, { cwd: call.cwd }),
+    run: (input) => Review.unresolve({ threadId: input.threadId }),
   }),
   ghTool({
     name: "comment_edit",
@@ -2417,10 +2542,7 @@ export const tools: readonly ClientTool[] = [
     run: ({ attachments, uploadRepository: upload, ...input }, call) =>
       attachOne(input.body, attachments, call, upload).pipe(
         Effect.flatMap((text) =>
-          Comment.edit(
-            { ...input, body: text, repo: call.repo },
-            { cwd: call.cwd },
-          ),
+          Comment.edit({ ...input, body: text, repo: call.repo }),
         ),
       ),
   }),
@@ -2434,8 +2556,7 @@ export const tools: readonly ClientTool[] = [
       id: Schema.Int,
       kind: Schema.optionalKey(Schema.Literals(["issue", "review"])),
     }),
-    run: (input, call) =>
-      Comment.remove({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Comment.remove({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "issue_create",
@@ -2461,10 +2582,7 @@ export const tools: readonly ClientTool[] = [
     ) =>
       attachOne(issueBody, attachments, call, upload).pipe(
         Effect.flatMap((text) =>
-          Issue.create(
-            { ...input, repo: call.repo, body: text },
-            { cwd: call.cwd },
-          ),
+          Issue.create({ ...input, repo: call.repo, body: text }),
         ),
         Effect.map((created) => ({
           number: Number(created.url.split("/").at(-1)),
@@ -2518,45 +2636,91 @@ export const tools: readonly ClientTool[] = [
             ? undefined
             : yield* attachOne(input.body, attachments, call, upload);
 
-        const changes = [
-          ...flag("title", input.title),
-          ...flag("body", text),
-          ...flags("add-label", input.addLabels),
-          ...flags("remove-label", input.removeLabels),
-          ...flags("add-assignee", input.addAssignees),
-          ...flags("remove-assignee", input.removeAssignees),
-          ...flag("milestone", input.milestone),
-          ...flag("type", input.type),
-          ...(input.removeType ? ["--remove-type"] : []),
-          ...flag(
-            "parent",
-            input.parent === undefined ? undefined : String(input.parent),
-          ),
-          ...(input.removeParent ? ["--remove-parent"] : []),
-          ...issueFlags("add-sub-issue", input.addSubIssues),
-          ...issueFlags("remove-sub-issue", input.removeSubIssues),
-          ...issueFlags("add-blocked-by", input.addBlockedBy),
-          ...issueFlags("remove-blocked-by", input.removeBlockedBy),
-          ...issueFlags("add-blocking", input.addBlocking),
-          ...issueFlags("remove-blocking", input.removeBlocking),
-        ];
+        const changed = [
+          input.title,
+          text,
+          input.addLabels,
+          input.removeLabels,
+          input.addAssignees,
+          input.removeAssignees,
+          input.milestone,
+          input.type,
+          input.removeType,
+          input.parent,
+          input.removeParent,
+          input.addSubIssues,
+          input.removeSubIssues,
+          input.addBlockedBy,
+          input.removeBlockedBy,
+          input.addBlocking,
+          input.removeBlocking,
+        ].some((value) => value !== undefined);
 
-        if (changes.length === 0)
+        if (!changed)
           return yield* new Tool.Error({ message: "Nothing to change" });
 
-        yield* withGh((gh) =>
-          gh.execute(
-            [
-              "issue",
-              "edit",
-              `--repo=${call.repo}`,
-              ...changes,
-              "--",
-              String(issue),
-            ],
-            { cwd: call.cwd },
-          ),
-        );
+        const { addAssignees, removeAssignees, milestone } = input;
+
+        const rest = Struct.omit(input, [
+          "body",
+          "addAssignees",
+          "removeAssignees",
+          "milestone",
+        ]);
+
+        yield* Issue.edit(issue, {
+          ...rest,
+          repo: call.repo,
+          ...(text !== undefined && { body: text }),
+        });
+
+        if (addAssignees !== undefined)
+          yield* Api.empty(
+            repoRequest(call.repo, `/issues/${issue}/assignees`, {
+              method: "POST",
+              body: { assignees: [...addAssignees] },
+            }),
+          );
+
+        if (removeAssignees !== undefined)
+          yield* Api.empty(
+            repoRequest(call.repo, `/issues/${issue}/assignees`, {
+              method: "DELETE",
+              body: { assignees: [...removeAssignees] },
+            }),
+          );
+
+        if (milestone !== undefined) {
+          const target = restTarget(call.repo);
+
+          const milestones = (yield* Api.pages(
+            {
+              endpoint: `repos/${target.path}/milestones`,
+              method: "GET",
+              query: { state: "all", per_page: 100 },
+              ...(target.hostname !== undefined && {
+                hostname: target.hostname,
+              }),
+            },
+            Schema.Array(
+              Schema.Struct({ number: Schema.Int, title: Schema.String }),
+            ),
+          )).flat();
+
+          const found = milestones.find((entry) => entry.title === milestone);
+
+          if (found === undefined)
+            return yield* new Tool.Error({
+              message: `${call.repo} has no milestone titled ${milestone}`,
+            });
+
+          yield* Api.empty(
+            repoRequest(call.repo, `/issues/${issue}`, {
+              method: "PATCH",
+              body: { milestone: found.number },
+            }),
+          );
+        }
       }),
   }),
   ghTool({
@@ -2577,9 +2741,7 @@ export const tools: readonly ClientTool[] = [
         call,
         input.uploadRepository,
       ).pipe(
-        Effect.flatMap((text) =>
-          postComment(call.repo, input.number, text, call.cwd),
-        ),
+        Effect.flatMap((text) => postComment(call.repo, input.number, text)),
       ),
   }),
   ghTool({
@@ -2606,11 +2768,69 @@ export const tools: readonly ClientTool[] = [
       attachments: artifactAttachments,
     }),
     run: ({ number: issue, attachments, ...input }, call) =>
-      IssueArtifact.create(
-        issue,
-        { ...input, repo: call.repo, attachments: ghAttachments(attachments) },
-        { cwd: call.cwd },
-      ),
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const base = { repo: call.repo };
+
+        if (input.sources === undefined || input.sources.length === 0) {
+          if (input.body === undefined || input.name === undefined)
+            return yield* new Tool.Error({
+              message: "Pass sources, or body and name for a single document",
+            });
+
+          return [
+            yield* IssueArtifact.create(issue, {
+              ...base,
+              name: input.name,
+              body: yield* attachOne(input.body, attachments, call, undefined),
+              ...(input.type !== undefined && { type: input.type }),
+            }),
+          ];
+        }
+
+        return yield* Effect.forEach(input.sources, (source) => {
+          if (/^https?:\/\//.test(source))
+            return IssueArtifact.create(issue, {
+              ...base,
+              name: input.name ?? source,
+              body: source,
+              type: "link",
+            });
+
+          const hash = source.indexOf("#");
+          const path = hash === -1 ? source : source.slice(0, hash);
+
+          const name =
+            hash === -1
+              ? (path.split("/").at(-1) ?? path)
+              : source.slice(hash + 1);
+
+          return fs.readFileString(resolve(call.cwd, path)).pipe(
+            Effect.flatMap((text) =>
+              attachOne(text, attachments, call, undefined),
+            ),
+            Effect.flatMap((body) =>
+              IssueArtifact.create(issue, {
+                ...base,
+                name,
+                body,
+                type:
+                  input.type ??
+                  (/\.html?$/i.test(path) ? "embedded_html" : "generic"),
+              }),
+            ),
+            Effect.catchTag("PlatformError", (error) =>
+              Effect.succeed({
+                status: "failed" as const,
+                name,
+                source,
+                reason: error.message,
+              }),
+            ),
+            Effect.map((result) => ({ ...result, source })),
+          );
+        });
+      }).pipe(Effect.provide(NodeServices.layer)),
   }),
   ghTool({
     name: "issue_artifact_edit",
@@ -2630,12 +2850,11 @@ export const tools: readonly ClientTool[] = [
       attachments: artifactAttachments,
     }),
     run: ({ number: issue, artifact, attachments, ...input }, call) =>
-      IssueArtifact.edit(
-        issue,
-        artifact,
-        { ...input, repo: call.repo, attachments: ghAttachments(attachments) },
-        { cwd: call.cwd },
-      ),
+      IssueArtifact.edit(issue, artifact, {
+        ...input,
+        repo: call.repo,
+        attachments: ghAttachments(attachments),
+      }),
   }),
   ghTool({
     name: "issue_artifact_delete",
@@ -2647,12 +2866,7 @@ export const tools: readonly ClientTool[] = [
       artifacts: Schema.Array(artifactNumber),
     }),
     run: (input, call) =>
-      IssueArtifact.remove(
-        input.number,
-        input.artifacts,
-        { repo: call.repo },
-        { cwd: call.cwd },
-      ),
+      IssueArtifact.remove(input.number, input.artifacts, { repo: call.repo }),
   }),
   ghTool({
     name: "issue_close",
@@ -2665,23 +2879,8 @@ export const tools: readonly ClientTool[] = [
       reason: Schema.optionalKey(Schema.Literals(["completed", "not planned"])),
       comment: Schema.optionalKey(Schema.String),
     }),
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "issue",
-            "close",
-            `--repo=${call.repo}`,
-            ...(input.reason === undefined ? [] : [`--reason=${input.reason}`]),
-            ...(input.comment === undefined
-              ? []
-              : [`--comment=${input.comment}`]),
-            "--",
-            String(input.number),
-          ],
-          { cwd: call.cwd },
-        ),
-      ).pipe(Effect.asVoid),
+    run: ({ number: issue, ...input }, call) =>
+      Issue.close(issue, { ...input, repo: call.repo }),
   }),
   ghTool({
     name: "issue_reopen",
@@ -2692,20 +2891,8 @@ export const tools: readonly ClientTool[] = [
       number: number("issue"),
       comment: Schema.optionalKey(Schema.String),
     }),
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "issue",
-            "reopen",
-            `--repo=${call.repo}`,
-            ...flag("comment", input.comment),
-            "--",
-            String(input.number),
-          ],
-          { cwd: call.cwd },
-        ),
-      ).pipe(Effect.asVoid),
+    run: ({ number: issue, ...input }, call) =>
+      Issue.reopen(issue, { ...input, repo: call.repo }),
   }),
   ghTool({
     name: "discussion_comment",
@@ -2732,14 +2919,12 @@ export const tools: readonly ClientTool[] = [
       ).pipe(
         Effect.flatMap((text) =>
           input.replyTo === undefined
-            ? Discussion.comment(
-                { repo: call.repo, number: input.number, body: text },
-                { cwd: call.cwd },
-              )
-            : Discussion.reply(
-                { commentId: input.replyTo, body: text },
-                { cwd: call.cwd },
-              ),
+            ? Discussion.comment({
+                repo: call.repo,
+                number: input.number,
+                body: text,
+              })
+            : Discussion.reply({ commentId: input.replyTo, body: text }),
         ),
       ),
   }),
@@ -2761,8 +2946,7 @@ export const tools: readonly ClientTool[] = [
       }),
       assets: Schema.optionalKey(Schema.Array(Schema.String)),
     }),
-    run: (input, call) =>
-      Release.create({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Release.create({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "release_edit",
@@ -2770,8 +2954,7 @@ export const tools: readonly ClientTool[] = [
       "Change a release's title, notes, target, or draft and prerelease state.",
     access: "write",
     input: Schema.Struct({ repo, tag: Schema.String, ...ReleaseSettings }),
-    run: (input, call) =>
-      Release.edit({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Release.edit({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "release_upload",
@@ -2786,7 +2969,7 @@ export const tools: readonly ClientTool[] = [
       clobber: Schema.optionalKey(Schema.Boolean),
     }),
     run: (input, call) =>
-      Release.upload({ ...input, repo: call.repo }, { cwd: call.cwd }),
+      CliRelease.upload({ ...input, repo: call.repo }, { cwd: call.cwd }),
   }),
   ghTool({
     name: "run_rerun",
@@ -2801,8 +2984,7 @@ export const tools: readonly ClientTool[] = [
         description: "The job's ID from run_jobs",
       }),
     }),
-    run: (input, call) =>
-      Workflow.rerun({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Workflow.rerun({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "workflow_dispatch",
@@ -2816,8 +2998,7 @@ export const tools: readonly ClientTool[] = [
       inputs: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
     }),
     resource: (input, repo) => `${repo} ${input.workflow}`,
-    run: (input, call) =>
-      Workflow.dispatch({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Workflow.dispatch({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "label_create",
@@ -2832,8 +3013,7 @@ export const tools: readonly ClientTool[] = [
       description: Schema.optionalKey(Schema.String),
       force: Schema.optionalKey(Schema.Boolean),
     }),
-    run: (input, call) =>
-      Label.create({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Label.create({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "label_delete",
@@ -2842,8 +3022,7 @@ export const tools: readonly ClientTool[] = [
     access: "write",
     input: Schema.Struct({ repo, name: Schema.String }),
     resource: (input, repo) => `${repo} ${input.name}`,
-    run: (input, call) =>
-      Label.remove({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Label.remove({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "label_edit",
@@ -2860,8 +3039,7 @@ export const tools: readonly ClientTool[] = [
       description: Schema.optionalKey(Schema.String),
     }),
     resource: (input, repo) => `${repo} ${input.name}`,
-    run: (input, call) =>
-      Label.edit({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Label.edit({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "label_clone",
@@ -2876,8 +3054,7 @@ export const tools: readonly ClientTool[] = [
       force: Schema.optionalKey(Schema.Boolean),
     }),
     resource: (input, repo) => `${repo} from ${input.source}`,
-    run: (input, call) =>
-      Label.clone({ ...input, repo: call.repo }, { cwd: call.cwd }),
+    run: (input, call) => Label.clone({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "release_delete",
@@ -2889,21 +3066,7 @@ export const tools: readonly ClientTool[] = [
       cleanupTag: Schema.optionalKey(Schema.Boolean),
     }),
     resource: (input, repo) => `${repo} ${input.tag}`,
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "release",
-            "delete",
-            `--repo=${call.repo}`,
-            "--yes",
-            ...(input.cleanupTag ? ["--cleanup-tag"] : []),
-            "--",
-            input.tag,
-          ],
-          { cwd: call.cwd },
-        ),
-      ).pipe(Effect.asVoid),
+    run: (input, call) => Release.remove({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "release_download",
@@ -2920,7 +3083,7 @@ export const tools: readonly ClientTool[] = [
       directory: Schema.String,
     }),
     run: (input, call) =>
-      Release.download({ ...input, repo: call.repo }, { cwd: call.cwd }),
+      CliRelease.download({ ...input, repo: call.repo }, { cwd: call.cwd }),
   }),
   ghTool({
     name: "run_cancel",
@@ -2928,10 +3091,7 @@ export const tools: readonly ClientTool[] = [
     access: "write",
     input: Schema.Struct({ repo, runId: Schema.Int }),
     run: (input, call) =>
-      Workflow.cancel(
-        { repo: call.repo, runId: input.runId },
-        { cwd: call.cwd },
-      ),
+      Workflow.cancel({ repo: call.repo, runId: input.runId }),
   }),
   ghTool({
     name: "repo_create",
@@ -2962,26 +3122,11 @@ export const tools: readonly ClientTool[] = [
       disableWiki: Schema.optionalKey(Schema.Boolean),
     }),
     resource: (input) => `${input.name} ${input.visibility}`,
-    run: (input, call) =>
-      withGh((gh) =>
-        gh.execute(
-          [
-            "repo",
-            "create",
-            input.name,
-            `--${input.visibility}`,
-            ...flag("description", input.description),
-            ...flag("homepage", input.homepage),
-            ...(input.readme ? ["--add-readme"] : []),
-            ...flag("gitignore", input.gitignore),
-            ...flag("license", input.license),
-            ...flag("template", input.template),
-            ...(input.disableIssues ? ["--disable-issues"] : []),
-            ...(input.disableWiki ? ["--disable-wiki"] : []),
-          ],
-          { cwd: call.cwd },
-        ),
-      ).pipe(Effect.map((output) => ({ url: output.stdout.trim() }))),
+    run: ({ readme, ...input }) =>
+      Repository.create({
+        ...input,
+        ...(readme && { addReadme: true }),
+      }),
   }),
   ghTool({
     name: "repo_edit",
@@ -3059,7 +3204,6 @@ export const tools: readonly ClientTool[] = [
             repoRequest(call.repo, "/topics", {
               method: "PUT",
               body: { names: topics },
-              options: { cwd: call.cwd },
             }),
           );
 
@@ -3067,9 +3211,7 @@ export const tools: readonly ClientTool[] = [
           repoRequest(
             call.repo,
             "",
-            changes
-              ? { method: "PATCH", body: patch, options: { cwd: call.cwd } }
-              : { method: "GET", options: { cwd: call.cwd } },
+            changes ? { method: "PATCH", body: patch } : { method: "GET" },
           ),
           RepositoryResponse,
         );
@@ -3088,15 +3230,10 @@ export const tools: readonly ClientTool[] = [
       }),
     }),
     run: (_, call) =>
-      Api.empty(
-        repoRequest(call.repo, "", {
-          method: "DELETE",
-          options: { cwd: call.cwd },
-        }),
-      ).pipe(
+      Api.empty(repoRequest(call.repo, "", { method: "DELETE" })).pipe(
         Effect.mapError((error) =>
-          error instanceof GhCommandError &&
-          error.stdout.includes("Must have admin rights")
+          Predicate.isTagged(error, "GitHubHttpError") &&
+          error.message.includes("Must have admin rights")
             ? new Tool.Error({
                 message: `Deleting ${call.repo} needs admin rights and the delete_repo scope. Add the scope with: gh auth refresh -h github.com -s delete_repo`,
                 error,
@@ -3133,7 +3270,6 @@ export const tools: readonly ClientTool[] = [
               value === undefined ? [] : [[key, value] as const],
             ),
           ),
-          options: { cwd: call.cwd },
         }),
         RepositoryResponse,
       ).pipe(Effect.map(repositorySummary)),
@@ -3156,7 +3292,6 @@ export const tools: readonly ClientTool[] = [
         repoRequest(call.repo, "/merge-upstream", {
           method: "POST",
           body: { branch: input.branch },
-          options: { cwd: call.cwd },
         }),
         Schema.Struct({
           message: Schema.String,
@@ -3182,7 +3317,7 @@ export const tools: readonly ClientTool[] = [
     }),
     resource: (input) => input.repository,
     run: (input, call) =>
-      Repository.clone(
+      CliRepository.clone(
         {
           repository: input.repository,
           directory: input.directory,
@@ -3213,18 +3348,17 @@ export const tools: readonly ClientTool[] = [
           input.uploadRepository ??
           (yield* uploadTarget(
             call.repo || (yield* currentRepository(call.cwd)),
-            call.cwd,
           ));
 
-        const url = yield* Attachment.upload(
-          { repository: target, path: input.path },
-          { cwd: call.cwd },
-        );
+        const url = yield* Attachment.upload({
+          repository: target,
+          path: resolve(call.cwd, input.path),
+        });
 
         return {
           url,
           repository: target,
-          markdown: markdownLink(input.path, input.alt ?? "", url),
+          markdown: Attachment.markdownLink(input.path, input.alt ?? "", url),
         };
       }),
   }),
@@ -3271,29 +3405,41 @@ export const tools: readonly ClientTool[] = [
         resource: `${method} ${endpointPattern(input.endpoint)}`,
       });
     },
-    run: ({ paginate, body: requestBody, ...input }, call) => {
-      const request = {
-        ...input,
-        method: input.method ?? "GET",
-        options: { cwd: call.cwd },
-      };
+    run: ({ paginate, body: requestBody, ...input }, call) =>
+      Effect.gen(function* () {
+        const placeholders = /\{(?:owner|repo)\}/.test(input.endpoint);
+        const current = placeholders ? yield* currentRepository(call.cwd) : "";
+        const [owner = "", name = ""] = current.split("/").slice(-2);
 
-      if (paginate && requestBody === undefined && request.method === "GET")
-        return Api.pages({ ...request, method: "GET" }, Schema.Unknown);
+        const request = {
+          ...input,
+          endpoint: input.endpoint
+            .replaceAll("{owner}", owner)
+            .replaceAll("{repo}", name),
+          method: input.method ?? "GET",
+        };
 
-      return Api.text(
-        requestBody === undefined ? request : { ...request, body: requestBody },
-      ).pipe(
-        Effect.map((output) =>
-          Option.getOrElse(
-            Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(
-              output,
+        if (paginate && requestBody === undefined && request.method === "GET")
+          return yield* Api.pages(
+            { ...request, method: "GET" },
+            Schema.Unknown,
+          );
+
+        return yield* Api.text(
+          requestBody === undefined
+            ? request
+            : { ...request, body: requestBody },
+        ).pipe(
+          Effect.map((output) =>
+            Option.getOrElse(
+              Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(
+                output,
+              ),
+              () => output,
             ),
-            () => output,
           ),
-        ),
-      );
-    },
+        );
+      }),
   }),
   ghTool({
     name: "graphql",
@@ -3334,10 +3480,8 @@ export const tools: readonly ClientTool[] = [
           });
         }),
       ),
-    run: (input, call) =>
-      Graphql.query(input.document, input.variables, Schema.Unknown, {
-        cwd: call.cwd,
-      }),
+    run: (input) =>
+      Graphql.query(input.document, input.variables, Schema.Unknown),
   }),
   ghTool({
     name: "project_list",
@@ -3352,7 +3496,7 @@ export const tools: readonly ClientTool[] = [
         description: "Include closed projects",
       }),
     }),
-    run: (input, call) => Project.list(input, { cwd: call.cwd }),
+    run: (input) => Project.list(input),
   }),
   ghTool({
     name: "project_view",
@@ -3361,7 +3505,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({ number: number("project"), owner: projectOwner }),
-    run: (input, call) => Project.view(input, { cwd: call.cwd }),
+    run: (input) => Project.view(input),
   }),
   ghTool({
     name: "project_field_list",
@@ -3374,7 +3518,7 @@ export const tools: readonly ClientTool[] = [
       owner: projectOwner,
       limit: Schema.optionalKey(Schema.Int),
     }),
-    run: (input, call) => Project.fieldList(input, { cwd: call.cwd }),
+    run: (input) => Project.fieldList(input),
   }),
   ghTool({
     name: "project_item_list",
@@ -3390,7 +3534,7 @@ export const tools: readonly ClientTool[] = [
         description: "A Projects filter, such as assignee:octocat -status:Done",
       }),
     }),
-    run: (input, call) => Project.itemList(input, { cwd: call.cwd }),
+    run: (input) => Project.itemList(input),
   }),
   ghTool({
     name: "codespace_list",
@@ -3431,7 +3575,7 @@ export const tools: readonly ClientTool[] = [
       }),
       visibility: Schema.optionalKey(Schema.Literals(["public", "secret"])),
     }),
-    run: (input, call) => Gist.list(input, { cwd: call.cwd }),
+    run: (input) => Gist.list(input),
   }),
   ghTool({
     name: "gist_view",
@@ -3442,7 +3586,7 @@ export const tools: readonly ClientTool[] = [
       gist: Schema.String.annotate({ description: "The gist's ID or URL" }),
       filename: Schema.optionalKey(Schema.String),
     }),
-    run: (input, call) => Gist.view(input, { cwd: call.cwd }),
+    run: (input) => Gist.view(input),
   }),
   ghTool({
     name: "ssh_key_list",
@@ -3450,7 +3594,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({}),
-    run: (_input, call) => SshKey.list({ cwd: call.cwd }),
+    run: () => SshKey.list(),
   }),
   ghTool({
     name: "gpg_key_list",
@@ -3458,7 +3602,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({}),
-    run: (_input, call) => GpgKey.list({ cwd: call.cwd }),
+    run: () => GpgKey.list(),
   }),
   ghTool({
     name: "repo_deploy_key_list",
@@ -3466,7 +3610,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "local",
     input: Schema.Struct({ repo }),
-    run: (input, call) => DeployKey.list(input, { cwd: call.cwd }),
+    run: (input, call) => DeployKey.list({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "ruleset_list",
@@ -3483,7 +3627,7 @@ export const tools: readonly ClientTool[] = [
       limit: Schema.optionalKey(Schema.Int),
       parents: rulesetParents,
     }),
-    run: (input, call) => Ruleset.list(input, { cwd: call.cwd }),
+    run: (input) => Ruleset.list(input),
   }),
   ghTool({
     name: "ruleset_view",
@@ -3498,7 +3642,7 @@ export const tools: readonly ClientTool[] = [
       }),
       parents: rulesetParents,
     }),
-    run: (input, call) => Ruleset.view(input, { cwd: call.cwd }),
+    run: (input) => Ruleset.view(input),
   }),
   ghTool({
     name: "ruleset_check",
@@ -3516,7 +3660,7 @@ export const tools: readonly ClientTool[] = [
         description: "Check the default branch instead",
       }),
     }),
-    run: (input, call) => Ruleset.check(input, { cwd: call.cwd }),
+    run: (input, call) => Ruleset.check({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "repo_autolink_list",
@@ -3525,7 +3669,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "local",
     input: Schema.Struct({ repo }),
-    run: (input, call) => Autolink.list(input, { cwd: call.cwd }),
+    run: (input, call) => Autolink.list({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "repo_autolink_view",
@@ -3533,7 +3677,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "local",
     input: Schema.Struct({ repo, id: Schema.Int }),
-    run: (input, call) => Autolink.view(input, { cwd: call.cwd }),
+    run: (input, call) => Autolink.view({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "agent_task_list",
@@ -3636,7 +3780,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({ limit: Schema.optionalKey(Schema.Int) }),
-    run: (input, call) => Org.list(input, { cwd: call.cwd }),
+    run: (input) => Org.list(input),
   }),
   ghTool({
     name: "status",
@@ -3660,7 +3804,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({}),
-    run: (_input, call) => Template.gitignoreList({ cwd: call.cwd }),
+    run: () => Template.gitignoreList(),
   }),
   ghTool({
     name: "repo_gitignore_view",
@@ -3669,7 +3813,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({ name: Schema.String }),
-    run: (input, call) => Template.gitignoreView(input, { cwd: call.cwd }),
+    run: (input) => Template.gitignoreView(input),
   }),
   ghTool({
     name: "repo_license_list",
@@ -3677,7 +3821,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({}),
-    run: (_input, call) => Template.licenseList({ cwd: call.cwd }),
+    run: () => Template.licenseList(),
   }),
   ghTool({
     name: "repo_license_view",
@@ -3686,7 +3830,7 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({ license: Schema.String }),
-    run: (input, call) => Template.licenseView(input, { cwd: call.cwd }),
+    run: (input) => Template.licenseView(input),
   }),
   ...stackTools,
 ];
