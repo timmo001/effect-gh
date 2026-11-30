@@ -1,5 +1,4 @@
-import { NodeServices } from "@effect/platform-node";
-import { Effect, Layer, Schema } from "effect";
+import { Effect, Redacted, Schema } from "effect";
 import { Api, layer } from "../src/index.js";
 
 export const Notification = Schema.Struct({
@@ -86,14 +85,12 @@ export const setIgnored = Effect.fn("Notifications.setIgnored")(function* (
 });
 
 // The caller still chooses when and how to run this effect.
-export const listNotificationsOnNode = Effect.fn("Notifications.listOnNode")(
-  function* (cwd: string, options: ListOptions = {}) {
-    return yield* listNotifications(options).pipe(
-      Effect.provide(
-        layer({ cwd, timeout: "30 seconds" }).pipe(
-          Layer.provide(NodeServices.layer),
-        ),
-      ),
-    );
-  },
-);
+export const listNotificationsWithToken = Effect.fn(
+  "Notifications.listWithToken",
+)(function* (token: string, options: ListOptions = {}) {
+  return yield* listNotifications(options).pipe(
+    Effect.provide(
+      layer({ token: Redacted.make(token), timeout: "30 seconds" }),
+    ),
+  );
+});

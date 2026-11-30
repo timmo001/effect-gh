@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import * as Codespace from "../src/codespace.js";
+import * as Codespace from "../src/cli/codespace.js";
 import { scriptedSpawner } from "./helpers.js";
 
 const gitStatus = {

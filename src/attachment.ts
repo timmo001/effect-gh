@@ -1,7 +1,8 @@
 import { Effect, Schema } from "effect";
 import * as Api from "./api.js";
-import { Gh, type GhOptions } from "./gh.js";
-import { decodeOptions, restRequest } from "./internal.js";
+import type { GitHubError } from "./errors.js";
+import { GitHub } from "./http.js";
+import { decodeOptions, restRequest, splitRepository } from "./internal.js";
 
 /** The repository is private, so its attachments would 404 for everyone without access to it. */
 export class PrivateRepositoryError extends Schema.TaggedError<PrivateRepositoryError>()(
@@ -32,7 +33,7 @@ const contentTypes = new Map([
 ]);
 
 const uploadOptions = Schema.Struct({
-  /** OWNER/REPO on github.com that the post lives in, or a public fork of it. */
+  /** OWNER/REPO that the post lives in, or a public fork of it. */
   repository: Schema.String.check(
     Schema.isPattern(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/),
   ),
@@ -51,54 +52,122 @@ export const contentType = (path: string) =>
   contentTypes.get(path.split(".").at(-1)?.toLowerCase() ?? "") ??
   "application/octet-stream";
 
+const Repo = Schema.Struct({ id: Schema.Int, private: Schema.Boolean });
+
+const repositoryOf = (repository: string) => {
+  const { owner, name, hostname } = splitRepository(repository);
+
+  return Api.json(
+    restRequest(
+      { endpoint: `repos/${owner}/${name}`, method: "GET" },
+      hostname,
+    ),
+    Repo,
+  );
+};
+
 /**
  * Upload a file as a user attachment, the way the web editor does, and return
  * its URL for use in Markdown. Works for review bodies, inline comments and
- * discussions, and without write access to the repository. Refuses private
- * repositories. The asset 404s until it is used in a post. Never retries.
+ * discussions. Refuses private repositories. The asset 404s until it is used
+ * in a post. A 404 from the upload means the token can't write to the
+ * repository. Never retries.
  */
 export const upload = Effect.fn("Attachment.upload")(function* (
   input: UploadOptions,
-  options?: Omit<GhOptions, "stdin">,
-) {
+): Effect.fn.Return<string, GitHubError | PrivateRepositoryError, GitHub> {
   const query = yield* decodeOptions(uploadOptions, input);
-
-  const repo = yield* Api.json(
-    restRequest(
-      { endpoint: `repos/${query.repository}`, method: "GET" },
-      undefined,
-      options,
-    ),
-    Schema.Struct({ id: Schema.Int, private: Schema.Boolean }),
-  );
+  const repo = yield* repositoryOf(query.repository);
 
   if (repo.private)
     return yield* new PrivateRepositoryError({ repository: query.repository });
 
+  const github = yield* GitHub;
   const name = query.path.split(/[\\/]/).at(-1) ?? query.path;
 
-  const url = `https://uploads.github.com/user-attachments/assets?${new URLSearchParams(
-    {
-      name,
-      content_type: query.contentType ?? contentType(name),
-      repository_id: String(repo.id),
-    },
-  ).toString()}`;
+  return yield* github.upload({
+    repositoryId: repo.id,
+    path: query.path,
+    contentType: query.contentType ?? contentType(name),
+  });
+});
 
-  const gh = yield* Gh;
+/** Markdown for an uploaded file: an image, a bare video URL for the player, or a link. */
+export const markdownLink = (path: string, alt: string, url: string) => {
+  const type = contentType(path);
 
-  return (yield* gh.json(
-    [
-      "api",
-      "--method",
-      "POST",
-      "--header=Content-Type: application/octet-stream",
-      "--input",
-      query.path,
-      "--",
-      url,
-    ],
-    Schema.Struct({ url: Schema.String }),
-    { ...options, stdin: undefined },
-  )).url;
+  if (type.startsWith("image/")) return `![${alt}](${url})`;
+
+  return type.startsWith("video/") ? url : `[${alt}](${url})`;
+};
+
+const escapeRegExp = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Files to upload with a text write, as `<file>` or `<file>#<alt text>`. */
+export interface AttachmentInput {
+  readonly attachments?: ReadonlyArray<string>;
+}
+
+const parseAttachment = (spec: string) => {
+  const hash = spec.indexOf("#");
+  const path = hash === -1 ? spec : spec.slice(0, hash);
+
+  return {
+    path,
+    alt:
+      hash === -1 ? (path.split(/[\\/]/).at(-1) ?? path) : spec.slice(hash + 1),
+  };
+};
+
+/**
+ * Upload each attachment against `repo` and swap each local path in the texts
+ * for its URL. A file no text references is added to the end of the first
+ * text. Returns the texts unchanged when there are no attachments, without
+ * sending a request.
+ */
+export const attach = Effect.fn("Attachment.attach")(function* (
+  texts: ReadonlyArray<string>,
+  attachments: ReadonlyArray<string> | undefined,
+  input: { readonly repo: string },
+): Effect.fn.Return<ReadonlyArray<string>, GitHubError, GitHub> {
+  if (attachments === undefined || attachments.length === 0) return texts;
+
+  const github = yield* GitHub;
+  const repo = yield* repositoryOf(input.repo);
+  const result = [...texts];
+
+  for (const spec of attachments) {
+    const file = parseAttachment(spec);
+
+    const url = yield* github.upload({
+      repositoryId: repo.id,
+      path: file.path,
+      contentType: contentType(file.path),
+    });
+
+    const pattern = new RegExp(
+      `(?:\\./)?${escapeRegExp(file.path.replace(/^\.\//, ""))}`,
+      "g",
+    );
+
+    if (result.some((text) => new RegExp(pattern.source).test(text))) {
+      for (const [index, text] of result.entries())
+        result[index] = text.replace(pattern, url);
+    } else {
+      result[0] =
+        `${result[0] ?? ""}\n\n${markdownLink(file.path, file.alt, url)}`.trimStart();
+    }
+  }
+
+  return result;
+});
+
+/** {@link attach} for a single text. */
+export const attachOne = Effect.fn("Attachment.attachOne")(function* (
+  text: string,
+  attachments: ReadonlyArray<string> | undefined,
+  input: { readonly repo: string },
+) {
+  return (yield* attach([text], attachments, input))[0] ?? text;
 });

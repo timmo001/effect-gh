@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Schema } from "effect";
 import * as Discussion from "../src/discussion.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
 const author = { login: "octocat" };
 
@@ -27,12 +27,14 @@ const reply = {
   url: "https://github.com/owner/repo/discussions/1#discussioncomment-2",
 };
 
-const data = (value: Schema.Json) => JSON.stringify({ data: value });
+const data = (value: Record<string, Schema.Json>) => ({
+  body: { data: value },
+});
 
 test("list stops at the limit and maps state to DiscussionState", async () => {
-  const fake = scriptedSpawner([
+  const fake = scriptedHttp([
     {
-      stdout: data({
+      ...data({
         repository: {
           discussions: {
             nodes: [summary(1), summary(2)],
@@ -48,8 +50,9 @@ test("list stops at the limit and maps state to DiscussionState", async () => {
       Discussion.list({ repo: "owner/repo", state: "closed", limit: 2 }),
     ),
   ).toEqual([summary(1), summary(2)]);
-  expect(fake.commands).toHaveLength(1);
-  expect(JSON.parse(fake.stdins[0] ?? "").variables).toEqual({
+  expect(fake.requests).toHaveLength(1);
+  expect(fake.requests[0]?.path).toBe("graphql");
+  expect(fake.requests[0]?.body.variables).toEqual({
     owner: "owner",
     name: "repo",
     states: ["CLOSED"],
@@ -59,9 +62,9 @@ test("list stops at the limit and maps state to DiscussionState", async () => {
 });
 
 test("comments flatten their replies", async () => {
-  const fake = scriptedSpawner([
+  const fake = scriptedHttp([
     {
-      stdout: data({
+      ...data({
         repository: {
           discussion: {
             comments: {
@@ -91,11 +94,11 @@ test("comment looks up the discussion ID, and reply the comment's discussion", a
     addDiscussionComment: { comment: { id: "DC_3", url: "https://example/3" } },
   });
 
-  const fake = scriptedSpawner([
-    { stdout: data({ repository: { discussion: { id: "D_1" } } }) },
-    { stdout: added },
-    { stdout: data({ node: { discussion: { id: "D_1" } } }) },
-    { stdout: added },
+  const fake = scriptedHttp([
+    { ...data({ repository: { discussion: { id: "D_1" } } }) },
+    added,
+    { ...data({ node: { discussion: { id: "D_1" } } }) },
+    added,
   ]);
 
   expect(
@@ -107,7 +110,7 @@ test("comment looks up the discussion ID, and reply the comment's discussion", a
     await fake.run(Discussion.reply({ commentId: "DC_1", body: "Hi again" })),
   ).toEqual({ id: "DC_3", url: "https://example/3" });
 
-  const variables = fake.stdins.map((stdin) => JSON.parse(stdin).variables);
+  const variables = fake.requests.map((request) => request.body.variables);
   expect(variables[1]).toEqual({
     discussionId: "D_1",
     body: "Hi",

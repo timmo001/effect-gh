@@ -1,7 +1,7 @@
 {
   "name": "@timmo001/effect-gh",
-  "version": "0.14.1",
-  "description": "An Effect v4 SDK for the GitHub CLI",
+  "version": "1.0.0",
+  "description": "An Effect v4 client for GitHub's REST and GraphQL APIs, with typed errors, retries and uploads",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,6 +11,11 @@
       "types": "./src/index.ts",
       "bun": "./src/index.ts",
       "import": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./src/cli/index.ts",
+      "bun": "./src/cli/index.ts",
+      "import": "./dist/cli/index.js"
     },
     "./package.json": "./package.json"
   },

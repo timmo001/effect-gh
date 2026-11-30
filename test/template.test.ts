@@ -1,25 +1,29 @@
 import { expect, test } from "bun:test";
 import * as Template from "../src/template.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
-test("template commands pass the expected argv and return stdout", async () => {
-  const gh = scriptedSpawner([
-    { stdout: "Go\nNode\n" },
-    { stdout: "*.exe\n" },
-    { stdout: "mit\tMIT\n" },
-    { stdout: "MIT License\n" },
+test("template functions read names, sources and licences", async () => {
+  const fake = scriptedHttp([
+    { body: ["Go", "Node"] },
+    { body: { name: "Go", source: "*.exe\n" } },
+    { body: [{ key: "mit", name: "MIT License", spdx_id: "MIT" }] },
+    { body: { key: "mit", body: "MIT License\n" } },
   ]);
 
-  expect(await gh.run(Template.gitignoreList())).toBe("Go\nNode\n");
-  expect(await gh.run(Template.gitignoreView({ name: "Go" }))).toBe("*.exe\n");
-  expect(await gh.run(Template.licenseList())).toBe("mit\tMIT\n");
-  expect(await gh.run(Template.licenseView({ license: "mit" }))).toBe(
+  expect(await fake.run(Template.gitignoreList())).toEqual(["Go", "Node"]);
+  expect(await fake.run(Template.gitignoreView({ name: "Go" }))).toBe(
+    "*.exe\n",
+  );
+  expect(await fake.run(Template.licenseList())).toEqual([
+    { key: "mit", name: "MIT License", spdxId: "MIT" },
+  ]);
+  expect(await fake.run(Template.licenseView({ license: "MIT" }))).toBe(
     "MIT License\n",
   );
-  expect(gh.args()).toEqual([
-    ["repo", "gitignore", "list"],
-    ["repo", "gitignore", "view", "--", "Go"],
-    ["repo", "license", "list"],
-    ["repo", "license", "view", "--", "mit"],
+  expect(fake.requests.map((request) => request.path)).toEqual([
+    "gitignore/templates",
+    "gitignore/templates/Go",
+    "licenses?per_page=100",
+    "licenses/mit",
   ]);
 });

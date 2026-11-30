@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
 import { Effect, Schema } from "effect";
-import { GhCommandError, GhDecodeError } from "../src/errors.js";
+import {
+  GitHubDecodeError,
+  GitHubGraphQLError,
+  GitHubHttpError,
+} from "../src/errors.js";
 import * as Graphql from "../src/graphql.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
-test("query posts the document and variables on stdin and decodes data", async () => {
-  const fake = scriptedSpawner([
-    { stdout: JSON.stringify({ data: { viewer: { login: "octocat" } } }) },
+test("query posts the document and variables and decodes data", async () => {
+  const fake = scriptedHttp([
+    { body: { data: { viewer: { login: "octocat" } } } },
   ]);
 
   const result = await fake.run(
@@ -19,33 +23,38 @@ test("query posts the document and variables on stdin and decodes data", async (
   );
 
   expect(result).toEqual({ viewer: { login: "octocat" } });
-  expect(fake.args()[0]).toEqual([
-    "api",
-    "--method",
-    "POST",
-    "--hostname=github.example",
-    "--input",
-    "-",
-    "--allow-escape-sequences",
-    "--",
-    "graphql",
-  ]);
-  expect(JSON.parse(fake.stdins[0] ?? "")).toEqual({
-    query: "query($a: Int) { viewer { login } }",
-    variables: { a: 1 },
+  expect(fake.requests[0]).toMatchObject({
+    method: "POST",
+    host: "github.example",
+    path: "api/graphql",
+    body: {
+      query: "query($a: Int) { viewer { login } }",
+      variables: { a: 1 },
+    },
   });
 });
 
-test("GraphQL errors fail with ResponseError even though gh exits non-zero", async () => {
-  const fake = scriptedSpawner([
+test("query uses the default host and an empty variables object", async () => {
+  const fake = scriptedHttp([{ body: { data: { x: 1 } } }]);
+
+  await fake.run(Graphql.query("{ x }", undefined, Schema.Unknown));
+
+  expect(fake.requests[0]).toMatchObject({
+    host: "api.github.com",
+    path: "graphql",
+    body: { query: "{ x }", variables: {} },
+  });
+});
+
+test("GraphQL errors fail with GitHubGraphQLError", async () => {
+  const fake = scriptedHttp([
     {
-      stdout: JSON.stringify({
+      body: {
         data: { repository: null },
         errors: [
           { type: "NOT_FOUND", path: ["repository"], message: "Not found" },
         ],
-      }),
-      exitCode: 1,
+      },
     },
   ]);
 
@@ -53,27 +62,27 @@ test("GraphQL errors fail with ResponseError even though gh exits non-zero", asy
     Graphql.query("{ x }", undefined, Schema.Unknown),
   );
 
-  expect(error).toBeInstanceOf(Graphql.ResponseError);
+  expect(error).toBeInstanceOf(GitHubGraphQLError);
   expect(error).toMatchObject({
     errors: [{ type: "NOT_FOUND", path: ["repository"], message: "Not found" }],
   });
 });
 
-test("non-JSON failures keep the command error and data mismatches are decode errors", async () => {
-  const failed = scriptedSpawner([{ stdout: "", exitCode: 1 }]);
+test("non-JSON failures are HTTP errors and data mismatches are decode errors", async () => {
+  const failed = scriptedHttp([{ status: 502, body: "Bad Gateway" }]);
+  const mismatch = scriptedHttp([{ body: { data: { x: 1 } } }]);
 
-  const mismatch = scriptedSpawner([
-    { stdout: JSON.stringify({ data: { x: 1 } }) },
-  ]);
+  const httpError = await failed.fail(
+    Graphql.query("{ x }", undefined, Schema.Unknown),
+  );
 
-  expect(
-    await failed.fail(Graphql.query("{ x }", undefined, Schema.Unknown)),
-  ).toBeInstanceOf(GhCommandError);
+  expect(httpError).toBeInstanceOf(GitHubHttpError);
+  expect(httpError).toMatchObject({ status: 502 });
   expect(
     await mismatch.fail(
       Graphql.query("{ x }", undefined, Schema.Struct({ x: Schema.String })),
     ),
-  ).toBeInstanceOf(GhDecodeError);
+  ).toBeInstanceOf(GitHubDecodeError);
 });
 
 test("operations reports kinds and top-level fields through aliases and fragments", async () => {

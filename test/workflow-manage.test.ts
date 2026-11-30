@@ -1,42 +1,21 @@
 import { expect, test } from "bun:test";
 import * as Workflow from "../src/workflow.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
-test("run cancel, delete and download pass the run and flags", async () => {
-  const gh = scriptedSpawner([]);
-  const repo = "owner/repo";
+const repo = "owner/repo";
 
-  await gh.run(Workflow.cancel({ repo, runId: 5, force: true }));
-  await gh.run(Workflow.remove({ repo, runId: 5 }));
-  await gh.run(
-    Workflow.download({
-      repo,
-      runId: 5,
-      directory: "out",
-      names: ["dist"],
-      patterns: ["logs-*"],
-    }),
-  );
-  expect(gh.args()).toEqual([
-    ["run", "cancel", "5", "--repo", repo, "--force"],
-    ["run", "delete", "5", "--repo", repo],
-    [
-      "run",
-      "download",
-      "5",
-      "--repo",
-      repo,
-      "--dir",
-      "out",
-      "--name",
-      "dist",
-      "--pattern",
-      "logs-*",
-    ],
+test("run cancel and delete call their endpoints", async () => {
+  const fake = scriptedHttp([]);
+
+  await fake.run(Workflow.cancel({ repo, runId: 5, force: true }));
+  await fake.run(Workflow.remove({ repo, runId: 5 }));
+  expect(fake.requests.map(({ method, path }) => ({ method, path }))).toEqual([
+    { method: "POST", path: "repos/owner/repo/actions/runs/5/force-cancel" },
+    { method: "DELETE", path: "repos/owner/repo/actions/runs/5" },
   ]);
 });
 
-test("listWorkflows decodes workflows and passes its flags", async () => {
+test("listWorkflows filters disabled workflows unless all is set", async () => {
   const workflow = {
     id: 161335,
     name: "CI",
@@ -44,34 +23,36 @@ test("listWorkflows decodes workflows and passes its flags", async () => {
     state: "active",
   };
 
-  const gh = scriptedSpawner([{ stdout: JSON.stringify([workflow]) }]);
+  const off = { ...workflow, id: 2, state: "disabled_manually" };
 
-  expect(
-    await gh.run(
-      Workflow.listWorkflows({ repo: "owner/repo", limit: 10, all: true }),
-    ),
-  ).toEqual([workflow]);
-  expect(gh.args()).toEqual([
-    [
-      "workflow",
-      "list",
-      "--repo",
-      "owner/repo",
-      "--limit",
-      "10",
-      "--json",
-      "id,name,path,state",
-      "--all",
-    ],
+  const fake = scriptedHttp([
+    { body: { workflows: [workflow, off] } },
+    { body: { workflows: [workflow, off] } },
   ]);
+
+  expect(await fake.run(Workflow.listWorkflows({ repo }))).toEqual([workflow]);
+  expect(
+    await fake.run(Workflow.listWorkflows({ repo, limit: 10, all: true })),
+  ).toEqual([workflow, off]);
 });
 
-test("viewWorkflow, enable and disable put the selector after --", async () => {
-  const gh = scriptedSpawner([{ stdout: "CI - ci.yml\n" }]);
-  const repo = "owner/repo";
+test("viewWorkflow reads the YAML at a ref, and enable and disable use PUT", async () => {
+  const workflow = {
+    id: 1,
+    name: "CI",
+    path: ".github/workflows/ci.yml",
+    state: "active",
+  };
+
+  const fake = scriptedHttp([
+    { body: workflow },
+    { body: "name: CI\n" },
+    {},
+    {},
+  ]);
 
   expect(
-    await gh.run(
+    await fake.run(
       Workflow.viewWorkflow({
         repo,
         workflow: "ci.yml",
@@ -79,22 +60,19 @@ test("viewWorkflow, enable and disable put the selector after --", async () => {
         yaml: true,
       }),
     ),
-  ).toBe("CI - ci.yml\n");
-  await gh.run(Workflow.enable({ repo, workflow: "ci.yml" }));
-  await gh.run(Workflow.disable({ repo, workflow: "-odd" }));
-  expect(gh.args()).toEqual([
-    [
-      "workflow",
-      "view",
-      "--repo",
-      repo,
-      "--ref",
-      "main",
-      "--yaml",
-      "--",
-      "ci.yml",
-    ],
-    ["workflow", "enable", "--repo", repo, "--", "ci.yml"],
-    ["workflow", "disable", "--repo", repo, "--", "-odd"],
+  ).toBe("name: CI\n");
+  await fake.run(Workflow.enable({ repo, workflow: "ci.yml" }));
+  await fake.run(Workflow.disable({ repo, workflow: "ci.yml" }));
+  expect(fake.requests.map(({ method, path }) => ({ method, path }))).toEqual([
+    { method: "GET", path: "repos/owner/repo/actions/workflows/ci.yml" },
+    {
+      method: "GET",
+      path: "repos/owner/repo/contents/.github/workflows/ci.yml?ref=main",
+    },
+    { method: "PUT", path: "repos/owner/repo/actions/workflows/ci.yml/enable" },
+    {
+      method: "PUT",
+      path: "repos/owner/repo/actions/workflows/ci.yml/disable",
+    },
   ]);
 });

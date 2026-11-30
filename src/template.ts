@@ -1,52 +1,77 @@
-import { Effect } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
+import { Effect, Schema } from "effect";
+import * as Api from "./api.js";
+import type { GitHubError } from "./errors.js";
+import type { GitHub } from "./http.js";
 
-/** The available `.gitignore` templates, as gh prints them. */
-export const gitignoreList = Effect.fn("Template.gitignoreList")(function* (
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const output = yield* gh.execute(["repo", "gitignore", "list"], options);
-
-  return output.stdout;
-});
+/** The available `.gitignore` template names. */
+export const gitignoreList = Effect.fn("Template.gitignoreList")(
+  function* (): Effect.fn.Return<ReadonlyArray<string>, GitHubError, GitHub> {
+    return yield* Api.json(
+      { endpoint: "gitignore/templates", method: "GET" },
+      Schema.Array(Schema.String),
+    );
+  },
+);
 
 /** A `.gitignore` template's contents; `name` is case-sensitive, such as `Go`. */
-export const gitignoreView = Effect.fn("Template.gitignoreView")(function* (
-  input: { readonly name: string },
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
+export const gitignoreView = Effect.fn("Template.gitignoreView")(
+  function* (input: {
+    readonly name: string;
+  }): Effect.fn.Return<string, GitHubError, GitHub> {
+    const template = yield* Api.json(
+      {
+        endpoint: `gitignore/templates/${encodeURIComponent(input.name)}`,
+        method: "GET",
+      },
+      Schema.Struct({ source: Schema.String }),
+    );
 
-  const output = yield* gh.execute(
-    ["repo", "gitignore", "view", "--", input.name],
-    options,
-  );
+    return template.source;
+  },
+);
 
-  return output.stdout;
+/** A licence in the common list. */
+export const License = Schema.Struct({
+  key: Schema.String,
+  name: Schema.String,
+  spdxId: Schema.NullOr(Schema.String),
 });
 
-/** The common licences, as gh prints them. */
-export const licenseList = Effect.fn("Template.licenseList")(function* (
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const output = yield* gh.execute(["repo", "license", "list"], options);
+export interface License extends Schema.Schema.Type<typeof License> {}
 
-  return output.stdout;
-});
+/** The common licences. */
+export const licenseList = Effect.fn("Template.licenseList")(
+  function* (): Effect.fn.Return<ReadonlyArray<License>, GitHubError, GitHub> {
+    const licenses = yield* Api.json(
+      { endpoint: "licenses", method: "GET", query: { per_page: 100 } },
+      Schema.Array(
+        Schema.Struct({
+          key: Schema.String,
+          name: Schema.String,
+          spdx_id: Schema.NullOr(Schema.String),
+        }),
+      ),
+    );
 
-/** A licence's text, by licence key or SPDX ID, such as `mit` or `AGPL-3.0`. */
-export const licenseView = Effect.fn("Template.licenseView")(function* (
-  input: { readonly license: string },
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
+    return licenses.map((license) => ({
+      key: license.key,
+      name: license.name,
+      spdxId: license.spdx_id,
+    }));
+  },
+);
 
-  const output = yield* gh.execute(
-    ["repo", "license", "view", "--", input.license],
-    options,
+/** A licence's text, by licence key, such as `mit` or `agpl-3.0`. */
+export const licenseView = Effect.fn("Template.licenseView")(function* (input: {
+  readonly license: string;
+}): Effect.fn.Return<string, GitHubError, GitHub> {
+  const license = yield* Api.json(
+    {
+      endpoint: `licenses/${encodeURIComponent(input.license.toLowerCase())}`,
+      method: "GET",
+    },
+    Schema.Struct({ body: Schema.String }),
   );
 
-  return output.stdout;
+  return license.body;
 });

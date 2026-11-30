@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
-import * as AgentTask from "../src/agent-task.js";
-import * as Attestation from "../src/attestation.js";
+import type { Schema } from "effect";
+import * as AgentTask from "../src/cli/agent-task.js";
+import * as Attestation from "../src/cli/attestation.js";
 import * as Discussion from "../src/discussion.js";
-import * as Extension from "../src/extension.js";
-import * as Release from "../src/release.js";
+import * as Extension from "../src/cli/extension.js";
 import * as Search from "../src/search.js";
-import * as Skill from "../src/skill.js";
-import { scriptedSpawner } from "./helpers.js";
+import * as Skill from "../src/cli/skill.js";
+import { scriptedHttp, scriptedSpawner } from "./helpers.js";
+
+const data = (value: Record<string, Schema.Json>) => ({
+  body: { data: value },
+});
 
 const user = { login: "octocat" };
 
@@ -54,50 +58,87 @@ test("search commits, issues, prs and repos pass filters and decode results", as
     owner: user,
   };
 
-  const gh = scriptedSpawner([
-    { stdout: JSON.stringify([commit]) },
-    { stdout: JSON.stringify([issue]) },
-    { stdout: JSON.stringify([{ ...issue, isDraft: false }]) },
-    { stdout: JSON.stringify([repo]) },
+  const restCommit = {
+    sha: "abc",
+    html_url: commit.url,
+    commit: commit.commit,
+    author: null,
+    repository: { full_name: "o/r", private: false },
+  };
+
+  const restIssue = {
+    number: 1,
+    title: "Bug",
+    state: "open",
+    html_url: issue.url,
+    body: null,
+    comments: 0,
+    created_at: issue.createdAt,
+    updated_at: issue.updatedAt,
+    closed_at: null,
+    user,
+    labels: [{ name: "bug" }],
+    repository_url: "https://api.github.com/repos/o/r",
+  };
+
+  const restRepo = {
+    full_name: "o/r",
+    name: "r",
+    description: null,
+    html_url: repo.url,
+    language: "TypeScript",
+    stargazers_count: 3,
+    forks_count: 1,
+    open_issues_count: 0,
+    archived: false,
+    fork: false,
+    private: false,
+    visibility: "public",
+    default_branch: "main",
+    pushed_at: repo.pushedAt,
+    updated_at: repo.updatedAt,
+    owner: user,
+  };
+
+  const fake = scriptedHttp([
+    { body: { items: [restCommit] } },
+    { body: { items: [restIssue] } },
+    { body: { items: [{ ...restIssue, pull_request: {}, draft: false }] } },
+    { body: { items: [restRepo] } },
   ]);
 
   expect(
-    await gh.run(
+    await fake.run(
       Search.commits({ query: "fix", owner: ["o"], hash: "abc", limit: 5 }),
     ),
   ).toEqual([commit]);
   expect(
-    await gh.run(Search.issues({ query: "bug", includePrs: true })),
+    await fake.run(Search.issues({ query: "bug", includePrs: true })),
   ).toEqual([issue]);
   expect(
-    await gh.run(Search.prs({ query: "x", draft: false, review: "approved" })),
-  ).toEqual([{ ...issue, isDraft: false }]);
+    await fake.run(
+      Search.prs({ query: "x", draft: false, review: "approved" }),
+    ),
+  ).toEqual([{ ...issue, isPullRequest: true, isDraft: false }]);
   expect(
-    await gh.run(
+    await fake.run(
       Search.repos({ query: "q", topic: ["a", "b"], sort: "stars" }),
     ),
   ).toEqual([repo]);
 
-  const [commits, issues, prs, repos] = gh.args();
-  expect(commits?.slice(0, 2)).toEqual(["search", "commits"]);
-  expect(commits?.slice(-2)).toEqual(["--", "fix"]);
-  expect(commits).toContain("--hash");
-  expect(issues).toContain("--include-prs");
-  expect(prs).toContain("--draft=false");
-  expect(prs).toContain("approved");
-  expect(repos).toContain("--sort");
-  expect(repos?.filter((arg) => arg === "--topic")).toHaveLength(2);
-});
+  const paths = fake.requests.map((request) => request.path);
 
-test("release verify and verifyAsset pass the tag and file after --", async () => {
-  const gh = scriptedSpawner([{ stdout: "" }, { stdout: "" }]);
+  const decoded = (path: string | undefined) =>
+    decodeURIComponent((path ?? "").replaceAll("+", " "));
 
-  await gh.run(Release.verify({ repo: "o/r", tag: "v1" }));
-  await gh.run(Release.verifyAsset({ repo: "o/r", file: "a.tgz" }));
-  expect(gh.args()).toEqual([
-    ["release", "verify", "--repo", "o/r", "--", "v1"],
-    ["release", "verify-asset", "--repo", "o/r", "--", "a.tgz"],
-  ]);
+  expect(paths[0]).toStartWith("search/commits?");
+  expect(paths[0]).toContain("per_page=5");
+  expect(decoded(paths[0])).toContain("fix user:o hash:abc");
+  expect(decoded(paths[1])).toContain("bug");
+  expect(decoded(paths[1])).not.toContain("is:issue");
+  expect(decoded(paths[2])).toContain("is:pr draft:false review:approved");
+  expect(paths[3]).toContain("sort=stars");
+  expect(decoded(paths[3])).toContain("topic:a topic:b");
 });
 
 test("attestation download, verify and trustedRoot build their argv", async () => {
@@ -179,14 +220,33 @@ test("extension search, exec and create build their argv", async () => {
   ]);
 });
 
-test("discussion create and edit use gh discussion", async () => {
-  const gh = scriptedSpawner([
-    { stdout: "https://github.com/o/r/discussions/9\n" },
-    { stdout: "" },
+test("discussion create and edit use GraphQL", async () => {
+  const labelled = (id: string) => data({ repository: { label: { id } } });
+
+  const fake = scriptedHttp([
+    data({
+      repository: {
+        id: "R_1",
+        discussionCategories: {
+          nodes: [{ id: "C_1", name: "General", slug: "general" }],
+        },
+      },
+    }),
+    data({
+      createDiscussion: {
+        discussion: { id: "D_9", url: "https://github.com/o/r/discussions/9" },
+      },
+    }),
+    labelled("L_x"),
+    data({ addLabelsToLabelable: { clientMutationId: null } }),
+    data({ repository: { discussion: { id: "D_9" } } }),
+    data({ updateDiscussion: { discussion: { id: "D_9" } } }),
+    labelled("L_y"),
+    data({ addLabelsToLabelable: { clientMutationId: null } }),
   ]);
 
   expect(
-    await gh.run(
+    await fake.run(
       Discussion.create({
         repo: "o/r",
         title: "T",
@@ -196,26 +256,24 @@ test("discussion create and edit use gh discussion", async () => {
       }),
     ),
   ).toEqual({ url: "https://github.com/o/r/discussions/9" });
-  await gh.run(
-    Discussion.edit({ discussion: 9, title: "N", addLabels: ["y"] }),
+  await fake.run(
+    Discussion.edit({
+      repo: "o/r",
+      discussion: 9,
+      title: "N",
+      addLabels: ["y"],
+    }),
   );
-  expect(gh.args()).toEqual([
-    [
-      "discussion",
-      "create",
-      "--repo",
-      "o/r",
-      "--title",
-      "T",
-      "--body",
-      "B",
-      "--category",
-      "General",
-      "--label",
-      "x",
-    ],
-    ["discussion", "edit", "--title", "N", "--add-label", "y", "--", "9"],
-  ]);
+
+  const variables = fake.requests.map((request) => request.body.variables);
+  expect(variables[1]).toEqual({
+    input: { repositoryId: "R_1", categoryId: "C_1", title: "T", body: "B" },
+  });
+  expect(variables[3]).toEqual({ labelableId: "D_9", labelIds: ["L_x"] });
+  expect(variables[5]).toEqual({
+    input: { discussionId: "D_9", title: "N" },
+  });
+  expect(variables[7]).toEqual({ labelableId: "D_9", labelIds: ["L_y"] });
 });
 
 test("agent-task create, list and view build argv and decode tasks", async () => {

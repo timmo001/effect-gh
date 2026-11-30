@@ -1,48 +1,83 @@
 import { Schema } from "effect";
 
-export class GhCommandError extends Schema.TaggedError<GhCommandError>()(
-  "GhCommandError",
+/** The rate-limit headers of a response, when it carried them. */
+export const RateLimitHeaders = Schema.Struct({
+  remaining: Schema.Int,
+  /** Reset time in epoch seconds. */
+  reset: Schema.Int,
+});
+
+export interface RateLimitHeaders extends Schema.Schema.Type<
+  typeof RateLimitHeaders
+> {}
+
+/** GitHub answered with a non-success status. */
+export class GitHubHttpError extends Schema.TaggedError<GitHubHttpError>()(
+  "GitHubHttpError",
   {
-    executable: Schema.String,
-    exitCode: Schema.Int,
-    stdout: Schema.String,
-    stdoutTruncated: Schema.Boolean,
-    stderr: Schema.String,
-    stderrTruncated: Schema.Boolean,
+    status: Schema.Int,
+    method: Schema.String,
+    url: Schema.String,
+    message: Schema.String,
+    documentationUrl: Schema.NullOr(Schema.String),
+    /** Seconds from the `retry-after` header. */
+    retryAfter: Schema.NullOr(Schema.Finite),
+    rateLimit: Schema.NullOr(RateLimitHeaders),
   },
 ) {}
 
-export class GhPlatformError extends Schema.TaggedError<GhPlatformError>()(
-  "GhPlatformError",
-  { executable: Schema.String, cause: Schema.Defect() },
+/** One entry of a GraphQL response's `errors`. */
+export const GraphQLErrorEntry = Schema.Struct({
+  message: Schema.String,
+  type: Schema.optionalKey(Schema.String),
+  path: Schema.optionalKey(
+    Schema.Array(Schema.Union([Schema.String, Schema.Int])),
+  ),
+});
+
+export interface GraphQLErrorEntry extends Schema.Schema.Type<
+  typeof GraphQLErrorEntry
+> {}
+
+/** The GraphQL response carried `errors`, such as NOT_FOUND. */
+export class GitHubGraphQLError extends Schema.TaggedError<GitHubGraphQLError>()(
+  "GitHubGraphQLError",
+  { errors: Schema.Array(GraphQLErrorEntry) },
 ) {}
 
-export class GhTimeoutError extends Schema.TaggedError<GhTimeoutError>()(
-  "GhTimeoutError",
-  { executable: Schema.String, timeoutMs: Schema.Finite },
-) {}
-
-export class GhDecodeError extends Schema.TaggedError<GhDecodeError>()(
-  "GhDecodeError",
+/** The request never produced a response: DNS, TLS, connection or abort failures. */
+export class GitHubNetworkError extends Schema.TaggedError<GitHubNetworkError>()(
+  "GitHubNetworkError",
   { cause: Schema.Defect() },
 ) {}
 
-/** Stdout grew past `GhOptions.maxOutputBytes`; the command was stopped. */
-export class GhOutputLimitError extends Schema.TaggedError<GhOutputLimitError>()(
-  "GhOutputLimitError",
-  { executable: Schema.String, limitBytes: Schema.Int },
+export class GitHubTimeoutError extends Schema.TaggedError<GitHubTimeoutError>()(
+  "GitHubTimeoutError",
+  { timeoutMs: Schema.Finite },
 ) {}
 
-/** Operation options failed schema validation before any command was spawned. */
-export class GhInvalidOptionsError extends Schema.TaggedError<GhInvalidOptionsError>()(
-  "GhInvalidOptionsError",
+export class GitHubDecodeError extends Schema.TaggedError<GitHubDecodeError>()(
+  "GitHubDecodeError",
   { cause: Schema.Defect() },
 ) {}
 
-export type GhError =
-  | GhCommandError
-  | GhPlatformError
-  | GhTimeoutError
-  | GhDecodeError
-  | GhOutputLimitError
-  | GhInvalidOptionsError;
+/** Operation options failed schema validation before any request was sent. */
+export class GitHubInvalidOptionsError extends Schema.TaggedError<GitHubInvalidOptionsError>()(
+  "GitHubInvalidOptionsError",
+  { cause: Schema.Defect() },
+) {}
+
+/** A local file for an upload could not be read. */
+export class GitHubFileError extends Schema.TaggedError<GitHubFileError>()(
+  "GitHubFileError",
+  { path: Schema.String, cause: Schema.Defect() },
+) {}
+
+export type GitHubError =
+  | GitHubHttpError
+  | GitHubGraphQLError
+  | GitHubNetworkError
+  | GitHubFileError
+  | GitHubTimeoutError
+  | GitHubDecodeError
+  | GitHubInvalidOptionsError;

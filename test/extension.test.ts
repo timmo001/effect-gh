@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseList, parseUpgrades } from "../src/extension.js";
+import { parseList, parseUpgrades } from "../src/cli/extension.js";
 
 test("parseList reads tab-separated and padded extension rows", () => {
   expect(

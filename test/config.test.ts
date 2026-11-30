@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import * as Alias from "../src/alias.js";
-import * as Config from "../src/config.js";
+import * as Alias from "../src/cli/alias.js";
+import * as Config from "../src/cli/config.js";
 import { scriptedSpawner } from "./helpers.js";
 
 test("config commands pass the host and put the key after --", async () => {

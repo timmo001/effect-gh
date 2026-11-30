@@ -1,6 +1,8 @@
 # effect-gh
 
-Effect v4 SDK for the GitHub CLI. The README documents usage and development.
+Effect v4 client for GitHub's REST and GraphQL APIs, with a token. The gh-binary
+wrappers live in `src/cli/`, exported as `@timmo001/effect-gh/cli`. The README
+documents usage and development.
 
 ## Tooling
 
@@ -12,7 +14,7 @@ Effect v4 SDK for the GitHub CLI. The README documents usage and development.
   releases. Regenerate the snapshot with `mise run tooling:refresh <tag>`, never by
   hand, record a review by setting `reviewed` in `tooling.yml` and pushing, and add
   new wrapped commands to `scripts/gh-contract.ts`. The gh-stack extension behind
-  `src/stack.ts` is tracked the same way in `tooling/gh-stack`, refreshed with
+  `src/cli/stack.ts` is tracked the same way in `tooling/gh-stack`, refreshed with
   `mise run tooling:refresh:stack <tag>`.
 - Use lowercase filenames, with kebab-case for multiword names.
 - `docs/` is the docs-kit site at `effect-gh.timmo.dev`, with its own `bun.lock`.
@@ -25,7 +27,7 @@ Effect v4 SDK for the GitHub CLI. The README documents usage and development.
 
 - Use Effect v4 services and layers, Schema at JSON boundaries and typed errors.
 - Keep effects lazy; consumers own the runtime and platform layers.
-- Scope subprocess resources and cancellation. Pass arguments without a shell.
+- Scope subprocess resources and cancellation in `src/cli/`. Pass arguments without a shell.
 - Keep dependencies explicit and avoid unsafe assertions and `any`.
 - Add modules and tests when real behaviour needs them.
 

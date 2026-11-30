@@ -1,13 +1,19 @@
 {
   "$schema": "https://jsr.io/schema/config-file.v1.json",
   "name": "@timmo001/effect-gh",
-  "version": "0.14.1",
-  "exports": "./jsr/index.js",
+  "version": "1.0.0",
+  "exports": {
+    ".": "./jsr/index.js",
+    "./cli": "./jsr/cli.js"
+  },
   "publish": {
     "include": [
       "jsr/index.js",
+      "jsr/cli.js",
       "dist/*.js",
       "dist/*.d.ts",
+      "dist/cli/*.js",
+      "dist/cli/*.d.ts",
       "package.json",
       "README.md",
       "LICENSE"

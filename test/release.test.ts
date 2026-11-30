@@ -1,141 +1,178 @@
 import { expect, test } from "bun:test";
-import { Effect, Layer } from "effect";
-import { ChildProcessSpawner } from "effect/process";
-import { layer } from "../src/gh.js";
+import type { Schema } from "effect";
+import { GitHubHttpError } from "../src/errors.js";
 import * as Release from "../src/release.js";
-import { fakeSpawner, scriptedSpawner, textStream } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
-const failing = (stderr: string) =>
-  fakeSpawner({
-    stderr: textStream(stderr),
-    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-  });
-
-test("exists is true for a release and false only when gh reports it missing", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const found = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify({ tagName: "v1" })),
-      });
-
-      const missing = yield* failing("release not found");
-      const denied = yield* failing("HTTP 403: Resource not accessible");
-      const input = { repo: "owner/repo", tag: "v1" };
-
-      expect(
-        yield* Release.exists(input).pipe(
-          Effect.provide(layer().pipe(Layer.provide(found.layer))),
-        ),
-      ).toBe(true);
-      expect(
-        yield* Release.exists(input).pipe(
-          Effect.provide(layer().pipe(Layer.provide(missing.layer))),
-        ),
-      ).toBe(false);
-      expect(
-        (yield* Release.exists(input).pipe(
-          Effect.provide(layer().pipe(Layer.provide(denied.layer))),
-          Effect.flip,
-        ))._tag,
-      ).toBe("GhCommandError");
-    }),
-  );
+const rest = (tag: string, extra: Record<string, Schema.Json> = {}) => ({
+  id: 9,
+  node_id: "RE_9",
+  tag_name: tag,
+  name: null,
+  html_url: `https://github.com/owner/repo/releases/tag/${tag}`,
+  url: "https://api.github.com/repos/owner/repo/releases/9",
+  upload_url: "https://uploads.github.com/repos/owner/repo/releases/9/assets",
+  tarball_url: null,
+  zipball_url: null,
+  author: { node_id: "U_1", login: "octocat" },
+  draft: false,
+  prerelease: false,
+  target_commitish: "main",
+  created_at: "2026-10-26T18:02:47Z",
+  published_at: "2026-10-26T18:05:00Z",
+  assets: [
+    {
+      id: 4,
+      name: "a.tar.gz",
+      browser_download_url: "https://github.com/owner/repo/a.tar.gz",
+    },
+  ],
+  ...extra,
 });
 
-test("create passes assets after the tag and settings as flags", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream("https://github.com/owner/repo/releases/tag/v1\n"),
-      });
-
-      expect(
-        yield* Release.create({
-          repo: "owner/repo",
-          tag: "v1",
-          assets: ["dist/a.tar.gz"],
-          title: "v1",
-          target: "abc123",
-          prerelease: true,
-        }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-      ).toEqual({ url: "https://github.com/owner/repo/releases/tag/v1" });
-      expect(fake.commands[0]).toMatchObject({
-        args: [
-          "release",
-          "create",
-          "v1",
-          "dist/a.tar.gz",
-          "--repo",
-          "owner/repo",
-          "--title",
-          "v1",
-          "--target",
-          "abc123",
-          "--prerelease=true",
-        ],
-      });
-    }),
-  );
-});
-
-test("list selects its fields and passes filters as flags", async () => {
-  const release = {
-    tagName: "v1",
-    name: "",
-    isDraft: true,
-    isPrerelease: false,
-    isLatest: false,
-    isImmutable: false,
-    createdAt: "2026-10-26T18:02:47Z",
-    publishedAt: "0001-01-01T00:00:00Z",
-  };
-
-  const gh = scriptedSpawner([{ stdout: JSON.stringify([release]) }]);
+test("view maps the REST release to the selected gh fields", async () => {
+  const fake = scriptedHttp([{ body: rest("v1") }]);
 
   expect(
-    await gh.run(
-      Release.list({
+    await fake.run(
+      Release.view({
         repo: "owner/repo",
-        limit: 5,
-        excludePrereleases: true,
-        order: "asc",
+        tag: "v1",
+        fields: ["tagName", "databaseId", "name", "isImmutable", "assets"],
       }),
     ),
-  ).toEqual([release]);
-  expect(gh.args()).toEqual([
-    [
-      "release",
-      "list",
-      "--repo",
-      "owner/repo",
-      "--limit",
-      "5",
-      "--exclude-pre-releases",
-      "--order",
-      "asc",
-      "--json",
-      "tagName,name,isDraft,isPrerelease,isLatest,isImmutable,createdAt,publishedAt",
+  ).toEqual({
+    tagName: "v1",
+    databaseId: 9,
+    name: "",
+    isImmutable: false,
+    assets: [
+      { name: "a.tar.gz", url: "https://github.com/owner/repo/a.tar.gz" },
     ],
+  });
+  expect(fake.requests[0]?.path).toBe("repos/owner/repo/releases/tags/v1");
+});
+
+test("exists is true for a release and false only for a 404", async () => {
+  const fake = scriptedHttp([
+    { body: rest("v1") },
+    { status: 404, body: { message: "Not Found" } },
+    { body: [] },
+    { status: 403, body: { message: "Forbidden" } },
+  ]);
+
+  const input = { repo: "owner/repo", tag: "v1" };
+
+  expect(await fake.run(Release.exists(input))).toBe(true);
+  expect(await fake.run(Release.exists(input))).toBe(false);
+  const forbidden = await fake.fail(Release.exists(input));
+
+  expect(forbidden).toBeInstanceOf(GitHubHttpError);
+  expect(forbidden).toMatchObject({ status: 403 });
+});
+
+test("create posts the settings and returns the URL", async () => {
+  const fake = scriptedHttp([
+    {},
+    { body: { html_url: "https://github.com/owner/repo/releases/tag/v1" } },
+  ]);
+
+  expect(
+    await fake.run(
+      Release.create({
+        repo: "owner/repo",
+        tag: "v1",
+        title: "v1",
+        target: "abc123",
+        prerelease: true,
+        verifyTag: true,
+        generateNotes: true,
+      }),
+    ),
+  ).toEqual({ url: "https://github.com/owner/repo/releases/tag/v1" });
+  expect(
+    fake.requests.map(({ method, path, body }) => ({ method, path, body })),
+  ).toEqual([
+    {
+      method: "GET",
+      path: "repos/owner/repo/git/ref/tags/v1",
+      body: undefined,
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/releases",
+      body: {
+        tag_name: "v1",
+        name: "v1",
+        target_commitish: "abc123",
+        prerelease: true,
+        generate_release_notes: true,
+      },
+    },
   ]);
 });
 
-test("remove and removeAsset skip the prompt", async () => {
-  const gh = scriptedSpawner([]);
+test("list pages, filters and marks the latest release", async () => {
+  const fake = scriptedHttp([
+    { body: rest("v2", { id: 10, draft: true, published_at: null }) },
+    {
+      body: [
+        rest("v2", { id: 10, draft: true, published_at: null }),
+        rest("v1", { prerelease: true, id: 8 }),
+        rest("v0"),
+      ],
+    },
+  ]);
 
-  await gh.run(Release.remove({ tag: "v1", cleanupTag: true }));
-  await gh.run(
+  expect(
+    await fake.run(
+      Release.list({ repo: "owner/repo", limit: 5, excludePrereleases: true }),
+    ),
+  ).toEqual([
+    {
+      tagName: "v2",
+      name: "",
+      isDraft: true,
+      isPrerelease: false,
+      isLatest: true,
+      isImmutable: false,
+      createdAt: "2026-10-26T18:02:47Z",
+      publishedAt: "0001-01-01T00:00:00Z",
+    },
+    {
+      tagName: "v0",
+      name: "",
+      isDraft: false,
+      isPrerelease: false,
+      isLatest: false,
+      isImmutable: false,
+      createdAt: "2026-10-26T18:02:47Z",
+      publishedAt: "2026-10-26T18:05:00Z",
+    },
+  ]);
+  expect(fake.requests[1]?.path).toBe("repos/owner/repo/releases?per_page=5");
+});
+
+test("remove deletes the release and its tag, and removeAsset the asset", async () => {
+  const fake = scriptedHttp([
+    { body: rest("v1") },
+    {},
+    {},
+    { body: rest("v1") },
+    {},
+  ]);
+
+  await fake.run(
+    Release.remove({ repo: "owner/repo", tag: "v1", cleanupTag: true }),
+  );
+  await fake.run(
     Release.removeAsset({ repo: "owner/repo", tag: "v1", asset: "a.tar.gz" }),
   );
-  expect(gh.args()).toEqual([
-    ["release", "delete", "v1", "--cleanup-tag", "--yes"],
-    [
-      "release",
-      "delete-asset",
-      "v1",
-      "a.tar.gz",
-      "--repo",
-      "owner/repo",
-      "--yes",
-    ],
+  expect(fake.requests.map(({ method, path }) => ({ method, path }))).toEqual([
+    { method: "GET", path: "repos/owner/repo/releases/tags/v1" },
+    { method: "DELETE", path: "repos/owner/repo/releases/9" },
+    { method: "DELETE", path: "repos/owner/repo/git/refs/tags/v1" },
+    { method: "GET", path: "repos/owner/repo/releases/tags/v1" },
+    { method: "DELETE", path: "repos/owner/repo/releases/assets/4" },
   ]);
 });

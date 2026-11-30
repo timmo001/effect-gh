@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import * as Autolink from "../src/autolink.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
 const autolink = {
   id: 1,
@@ -9,21 +9,22 @@ const autolink = {
   urlTemplate: "https://example.com/TICKET?query=<num>",
 };
 
-test("list returns no autolinks when gh prints nothing", async () => {
-  const gh = scriptedSpawner([{ stdout: "" }]);
+const rest = {
+  id: 1,
+  is_alphanumeric: true,
+  key_prefix: "TICKET-",
+  url_template: "https://example.com/TICKET?query=<num>",
+};
 
-  expect(await gh.run(Autolink.list({ repo: "owner/repo" }))).toEqual([]);
-});
-
-test("create, remove, list and view pass the expected argv", async () => {
-  const gh = scriptedSpawner([
-    { stdout: "" },
-    { stdout: "" },
-    { stdout: JSON.stringify([autolink]) },
-    { stdout: JSON.stringify(autolink) },
+test("create, remove, list and view call the autolink endpoints", async () => {
+  const fake = scriptedHttp([
+    { status: 201, body: rest },
+    { status: 204, body: "" },
+    { body: [rest] },
+    { body: rest },
   ]);
 
-  await gh.run(
+  await fake.run(
     Autolink.create({
       repo: "owner/repo",
       keyPrefix: "TICKET-",
@@ -31,41 +32,35 @@ test("create, remove, list and view pass the expected argv", async () => {
       numeric: true,
     }),
   );
-  await gh.run(Autolink.remove({ repo: "owner/repo", id: 1 }));
-  expect(await gh.run(Autolink.list({ repo: "owner/repo" }))).toEqual([
+  await fake.run(Autolink.remove({ repo: "owner/repo", id: 1 }));
+  expect(await fake.run(Autolink.list({ repo: "owner/repo" }))).toEqual([
     autolink,
   ]);
-  expect(await gh.run(Autolink.view({ id: 1 }))).toEqual(autolink);
-  expect(gh.args()).toEqual([
-    [
-      "repo",
-      "autolink",
-      "create",
-      "--repo",
-      "owner/repo",
-      "--numeric",
-      "--",
-      "TICKET-",
-      "https://example.com/TICKET?query=<num>",
-    ],
-    ["repo", "autolink", "delete", "--repo", "owner/repo", "--yes", "--", "1"],
-    [
-      "repo",
-      "autolink",
-      "list",
-      "--repo",
-      "owner/repo",
-      "--json",
-      "id,isAlphanumeric,keyPrefix,urlTemplate",
-    ],
-    [
-      "repo",
-      "autolink",
-      "view",
-      "--json",
-      "id,isAlphanumeric,keyPrefix,urlTemplate",
-      "--",
-      "1",
-    ],
+  expect(await fake.run(Autolink.view({ repo: "owner/repo", id: 1 }))).toEqual(
+    autolink,
+  );
+  expect(
+    fake.requests.map(({ method, path, body }) => ({ method, path, body })),
+  ).toEqual([
+    {
+      method: "POST",
+      path: "repos/owner/repo/autolinks",
+      body: {
+        key_prefix: "TICKET-",
+        url_template: autolink.urlTemplate,
+        is_alphanumeric: false,
+      },
+    },
+    {
+      method: "DELETE",
+      path: "repos/owner/repo/autolinks/1",
+      body: undefined,
+    },
+    {
+      method: "GET",
+      path: "repos/owner/repo/autolinks?per_page=100",
+      body: undefined,
+    },
+    { method: "GET", path: "repos/owner/repo/autolinks/1", body: undefined },
   ]);
 });

@@ -1,15 +1,6 @@
 import { expect, test } from "bun:test";
-import { Deferred, Effect, Fiber, Layer, PlatformError, Stream } from "effect";
-import { TestClock } from "effect/testing";
-import { ChildProcessSpawner } from "effect/process";
-import {
-  GhCommandError,
-  GhDecodeError,
-  GhTimeoutError,
-} from "../src/errors.js";
-import { layer } from "../src/gh.js";
 import * as PullRequest from "../src/pull-request.js";
-import { fakeSpawner, scriptedSpawner, textStream } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
 const summary: PullRequest.Summary = {
   number: 42,
@@ -21,449 +12,426 @@ const summary: PullRequest.Summary = {
   headRefOid: "1234567890abcdef",
 };
 
-test("list uses fixed fields and defaults, with literal repository and filter values", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify([summary])),
-      });
+const restPull = {
+  node_id: "PR_42",
+  number: 42,
+  title: "Fix checks",
+  html_url: "https://github.com/owner/repo/pull/42",
+  state: "open",
+  draft: false,
+  merged: false,
+  body: "Body",
+  head: {
+    ref: "fix/checks",
+    sha: "1234567890abcdef",
+    repo: { full_name: "fork/repo" },
+  },
+};
 
-      const ghLayer = layer().pipe(Layer.provide(fake.layer));
-      const listing = PullRequest.list({ repository: "owner/repo" });
-      expect(fake.commands).toHaveLength(0);
-      expect(yield* listing.pipe(Effect.provide(ghLayer))).toEqual([summary]);
-      yield* PullRequest.list({
-        repository: "--help",
-        state: "all",
-        limit: 10,
-        base: "--web",
-        head: "$(touch nope); branch",
-        cwd: "/checkout",
-        env: { GH_HOST: "github.example.com" },
-      }).pipe(Effect.provide(ghLayer));
-      const first = fake.commands[0];
-      const second = fake.commands[1];
+const repository = "owner/repo";
 
-      if (
-        first?._tag !== "StandardCommand" ||
-        second?._tag !== "StandardCommand"
-      )
-        throw new Error("Expected standard commands");
-      expect(first.args).toEqual([
-        "pr",
-        "list",
-        "--repo=owner/repo",
-        "--state=open",
-        "--limit=30",
-        "--json=number,title,url,state,isDraft,headRefName,headRefOid",
-      ]);
-      expect(second.args).toEqual([
-        "pr",
-        "list",
-        "--repo=--help",
-        "--state=all",
-        "--limit=10",
-        "--json=number,title,url,state,isDraft,headRefName,headRefOid",
-        "--base=--web",
-        "--head=$(touch nope); branch",
-      ]);
-      expect(second.options).toMatchObject({
-        shell: false,
-        cwd: "/checkout",
-        env: { GH_HOST: "github.example.com" },
-      });
-    }),
-  );
+const page = (nodes: ReadonlyArray<unknown>) => ({
+  body: {
+    data: {
+      search: { nodes, pageInfo: { hasNextPage: false, endCursor: null } },
+    },
+  },
 });
 
-test.each([
-  42,
-  "--web",
-  "$(touch nope); branch",
-  "https://github.com/owner/repo/pull/42",
-])("view passes selector %s after the option terminator", async (selector) => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(summary)),
-      });
+const summed = (requests: ReadonlyArray<{ method: string; path: string }>) =>
+  requests.map(({ method, path }) => `${method} ${path}`);
 
-      expect(
-        yield* PullRequest.view(selector, { repository: "owner/repo" }).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        ),
-      ).toEqual(summary);
-      const command = fake.commands[0];
+const detailed = (
+  requests: ReadonlyArray<{ method: string; path: string; body: unknown }>,
+) => requests.map(({ method, path, body }) => ({ method, path, body }));
 
-      if (command?._tag !== "StandardCommand")
-        throw new Error("Expected a standard command");
-      expect(command.args).toEqual([
-        "pr",
-        "view",
-        "--repo=owner/repo",
-        "--json=number,title,url,state,isDraft,headRefName,headRefOid",
-        "--",
-        String(selector),
-      ]);
-      expect(command.options.shell).toBe(false);
-    }),
-  );
+test("list searches open pull requests by default and decodes summaries", async () => {
+  const fake = scriptedHttp([page([summary])]);
+
+  expect(await fake.run(PullRequest.list({ repository }))).toEqual([summary]);
+  expect(fake.requests[0]?.path).toBe("graphql");
+  expect(fake.requests[0]?.body).toMatchObject({
+    variables: {
+      q: "repo:owner/repo is:pr is:open sort:created-desc",
+      first: 30,
+    },
+  });
 });
 
-test.each([
-  { exitCode: 0, bucket: "pass", state: "SUCCESS", status: "success" },
-  { exitCode: 1, bucket: "fail", state: "FAILURE", status: "failure" },
-  { exitCode: 8, bucket: "pending", state: "IN_PROGRESS", status: "pending" },
-] as const)(
-  "checks returns structured $status data for exit $exitCode without re-executing",
-  async ({ exitCode, bucket, state, status }) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const checks: ReadonlyArray<PullRequest.Check> = [
-          {
-            name: "build",
-            bucket,
-            state,
-            link: "https://example.com/check",
-            workflow: "CI",
-          },
-          {
-            name: "external",
-            bucket: "skipping",
-            state: "SKIPPED",
-            link: null,
-            workflow: null,
-          },
-          {
-            name: "cancelled",
-            bucket: "cancel",
-            state: "CANCELLED",
-            link: "",
-            workflow: "",
-          },
-        ];
+test("view maps a REST pull request, and URL selectors name their own repository", async () => {
+  const fake = scriptedHttp([
+    { body: restPull },
+    { body: { ...restPull, merged: true, state: "closed" } },
+  ]);
 
-        const json = JSON.stringify(checks);
-
-        const fake = yield* fakeSpawner({
-          stdout: textStream(json.slice(0, 17)).pipe(
-            Stream.concat(textStream(json.slice(17))),
-          ),
-          stderr: textStream("diagnostic output"),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
-        });
-
-        const result = yield* PullRequest.checks("--web", {
-          repository: "owner/repo",
-          required: true,
-          executable: "custom-gh",
-        }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer))));
-
-        expect(result).toEqual({ checks, status, exitCode });
-        expect(fake.commands).toHaveLength(1);
-        const command = fake.commands[0];
-
-        if (command?._tag !== "StandardCommand")
-          throw new Error("Expected a standard command");
-        expect(command.command).toBe("custom-gh");
-        expect(command.args).toEqual([
-          "pr",
-          "checks",
-          "--repo=owner/repo",
-          "--json=name,state,bucket,link,workflow",
-          "--required",
-          "--",
-          "--web",
-        ]);
-        expect(command.options.shell).toBe(false);
-        expect(fake.releases()).toBe(1);
-      }),
-    );
-  },
-);
-
-test.each(["", "not JSON", '{"message":"Bad credentials"}', '[{"name":42}]'])(
-  "checks preserves genuine exit 1 failures for invalid output: %s",
-  async (stdout) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({
-          stdout: textStream(stdout),
-          stderr: textStream("authentication failed"),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-        });
-
-        const error = yield* PullRequest.checks(42, {
-          repository: "owner/repo",
-        }).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          Effect.flip,
-        );
-
-        expect(error).toBeInstanceOf(GhCommandError);
-        expect(error).toMatchObject({
-          exitCode: 1,
-          stderr: "authentication failed",
-          stderrTruncated: false,
-        });
-        expect(fake.commands).toHaveLength(1);
-      }),
-    );
-  },
-);
-
-test.each([
-  "not JSON",
-  '[{"name":42}]',
-  '[{"name":"CI","state":"SUCCESS","bucket":"unknown","link":null,"workflow":null}]',
-])(
-  "checks rejects malformed or invalid successful output: %s",
-  async (stdout) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({ stdout: textStream(stdout) });
-        expect(
-          yield* PullRequest.checks(42, { repository: "owner/repo" }).pipe(
-            Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-            Effect.flip,
-          ),
-        ).toBeInstanceOf(GhDecodeError);
-      }),
-    );
-  },
-);
-
-test("checks preserves unexpected exits and their stderr even with valid JSON", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream("[]"),
-        stderr: textStream("unexpected failure"),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(4)),
-      });
-
-      const error = yield* PullRequest.checks(42, {
-        repository: "owner/repo",
-      }).pipe(
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        Effect.flip,
-      );
-
-      expect(error._tag).toBe("GhCommandError");
-      expect(error).toMatchObject({
-        exitCode: 4,
-        stderr: "unexpected failure",
-      });
-      expect(fake.commands).toHaveLength(1);
-    }),
-  );
-});
-
-test("checks preserves platform errors after valid output", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const cause = PlatformError.systemError({
-        module: "ChildProcess",
-        method: "exitCode",
-        // oxlint-disable-next-line anti-slop-effect/no-manual-tagged-construction -- systemError requires the reason tag in its options.
-        _tag: "Unknown",
-      });
-
-      const fake = yield* fakeSpawner({
-        stdout: textStream("[]"),
-        exitCode: Effect.fail(cause),
-      });
-
-      const error = yield* PullRequest.checks(42, {
-        repository: "owner/repo",
-      }).pipe(
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        Effect.flip,
-      );
-
-      expect(error._tag).toBe("GhPlatformError");
-      expect(error).toMatchObject({ cause });
-      expect(fake.releases()).toBe(1);
-    }),
-  );
-});
-
-test.each(["timeout", "interruption"] as const)(
-  "checks preserves %s and closes the child",
-  async (operation) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({
-          stdout: textStream("[]"),
-          exitCode: Effect.never,
-        });
-
-        const fiber = yield* PullRequest.checks(42, {
-          repository: "owner/repo",
-          timeout: "5 seconds",
-        }).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          Effect.flip,
-          Effect.forkChild,
-        );
-
-        yield* Deferred.await(fake.spawned);
-
-        if (operation === "timeout") {
-          yield* TestClock.adjust("5 seconds");
-          expect(yield* Fiber.join(fiber)).toBeInstanceOf(GhTimeoutError);
-        } else {
-          yield* Fiber.interrupt(fiber);
-        }
-
-        expect(fake.releases()).toBe(1);
-        expect(fake.commands).toHaveLength(1);
-      }).pipe(Effect.provide(TestClock.layer())),
-    );
-  },
-);
-
-test("close, reopen, ready and comment pass flags before the selector", async () => {
-  const gh = scriptedSpawner([]);
-  const repository = "owner/repo";
-
-  await gh.run(
-    PullRequest.close(42, { repository, comment: "Stale", deleteBranch: true }),
-  );
-  await gh.run(PullRequest.reopen("--web", { repository }));
-  await gh.run(PullRequest.ready(42, { repository, undo: true }));
-  await gh.run(
-    PullRequest.comment(42, {
-      repository,
-      body: "Thanks",
-      attachments: ["shot.png#Screenshot"],
-    }),
-  );
-  expect(gh.args()).toEqual([
-    [
-      "pr",
-      "close",
-      "--repo=owner/repo",
-      "--comment=Stale",
-      "--delete-branch",
-      "--",
-      "42",
-    ],
-    ["pr", "reopen", "--repo=owner/repo", "--", "--web"],
-    ["pr", "ready", "--repo=owner/repo", "--undo", "--", "42"],
-    [
-      "pr",
-      "comment",
-      "--repo=owner/repo",
-      "--body=Thanks",
-      "--attach=shot.png#Screenshot",
-      "--",
-      "42",
-    ],
+  expect(await fake.run(PullRequest.view(42, { repository }))).toEqual(summary);
+  expect(
+    await fake.run(
+      PullRequest.view("https://github.com/other/thing/pull/9", { repository }),
+    ),
+  ).toMatchObject({ state: "MERGED" });
+  expect(summed(fake.requests)).toEqual([
+    "GET repos/owner/repo/pulls/42",
+    "GET repos/other/thing/pulls/9",
   ]);
 });
 
-test("checkout, lock, unlock, review and updateBranch pass exact argv", async () => {
-  const gh = scriptedSpawner([]);
-  const repository = "owner/repo";
+test.each([
+  { state: "SUCCESS", status: "success", exitCode: 0, bucket: "pass" },
+  { state: "FAILURE", status: "failure", exitCode: 1, bucket: "fail" },
+  { state: "IN_PROGRESS", status: "pending", exitCode: 8, bucket: "pending" },
+] as const)(
+  "checks returns $status data for $state",
+  async ({ state, status, exitCode, bucket }) => {
+    const run = {
+      isRequired: true,
+      name: "build",
+      status: state === "IN_PROGRESS" ? state : "COMPLETED",
+      conclusion: state === "IN_PROGRESS" ? null : state,
+      detailsUrl: "https://example.com/check",
+      checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+    };
 
-  await gh.run(
-    PullRequest.checkout(
-      42,
-      { repository, branch: "local", detach: true, recurseSubmodules: true },
-      { cwd: "/work/repo" },
+    const external = {
+      isRequired: false,
+      context: "ext",
+      state: "SUCCESS",
+      targetUrl: null,
+    };
+
+    const fake = scriptedHttp([
+      {
+        body: {
+          data: {
+            repository: {
+              pullRequest: {
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        statusCheckRollup: {
+                          contexts: { nodes: [run, external] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    ]);
+
+    expect(await fake.run(PullRequest.checks(42, { repository }))).toEqual({
+      checks: [
+        {
+          name: "build",
+          state,
+          bucket,
+          link: "https://example.com/check",
+          workflow: "CI",
+        },
+        {
+          name: "ext",
+          state: "SUCCESS",
+          bucket: "pass",
+          link: null,
+          workflow: null,
+        },
+      ],
+      status,
+      exitCode,
+    });
+  },
+);
+
+test("checks without a rollup succeed with no checks", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        data: {
+          repository: {
+            pullRequest: {
+              commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
+            },
+          },
+        },
+      },
+    },
+  ]);
+
+  expect(
+    await fake.run(PullRequest.checks(42, { repository, required: true })),
+  ).toEqual({ checks: [], status: "success", exitCode: 0 });
+});
+
+test("checks sends a GraphQL document with balanced braces", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        data: {
+          repository: {
+            pullRequest: {
+              commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
+            },
+          },
+        },
+      },
+    },
+  ]);
+
+  await fake.run(PullRequest.checks(42, { repository }));
+
+  const query: string = fake.requests[0]?.body.query;
+
+  expect(query.split("{").length).toBe(query.split("}").length);
+});
+
+test("create opens a draft pull request and assigns it", async () => {
+  const fake = scriptedHttp([
+    { body: { number: 43, html_url: "https://github.com/owner/repo/pull/43" } },
+    { body: {} },
+  ]);
+
+  expect(
+    await fake.run(
+      PullRequest.create({
+        repository,
+        base: "main",
+        head: "feature",
+        title: "Title",
+        body: "Body",
+        draft: true,
+        assignees: ["octocat"],
+      }),
     ),
+  ).toEqual({ url: "https://github.com/owner/repo/pull/43" });
+  expect(detailed(fake.requests)).toEqual([
+    {
+      method: "POST",
+      path: "repos/owner/repo/pulls",
+      body: {
+        title: "Title",
+        head: "feature",
+        base: "main",
+        body: "Body",
+        draft: true,
+      },
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/43/assignees",
+      body: { assignees: ["octocat"] },
+    },
+  ]);
+});
+
+test("edit patches the pull request and changes assignees and labels", async () => {
+  const fake = scriptedHttp([]);
+
+  await fake.run(
+    PullRequest.edit(42, {
+      repository,
+      title: "New",
+      body: "Text",
+      addAssignees: ["octocat"],
+      addLabels: ["bug"],
+      removeLabels: ["needs triage"],
+    }),
   );
-  await gh.run(PullRequest.checkout("feature", { force: true }));
-  await gh.run(PullRequest.lock(42, { repository, reason: "resolved" }));
-  await gh.run(PullRequest.unlock(42, { repository }));
-  await gh.run(
+  expect(detailed(fake.requests)).toEqual([
+    {
+      method: "PATCH",
+      path: "repos/owner/repo/pulls/42",
+      body: { title: "New", body: "Text" },
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/42/assignees",
+      body: { assignees: ["octocat"] },
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/42/labels",
+      body: { labels: ["bug"] },
+    },
+    {
+      method: "DELETE",
+      path: "repos/owner/repo/issues/42/labels/needs%20triage",
+      body: undefined,
+    },
+  ]);
+});
+
+test("merge puts a merge, and auto-merge uses GraphQL with the node ID", async () => {
+  const fake = scriptedHttp([
+    { body: {} },
+    { body: restPull },
+    { body: { data: {} } },
+  ]);
+
+  await fake.run(PullRequest.merge(42, { repository, method: "squash" }));
+  await fake.run(
+    PullRequest.merge(42, { repository, method: "rebase", auto: true }),
+  );
+  expect(summed(fake.requests)).toEqual([
+    "PUT repos/owner/repo/pulls/42/merge",
+    "GET repos/owner/repo/pulls/42",
+    "POST graphql",
+  ]);
+  expect(fake.requests[0]?.body).toEqual({ merge_method: "squash" });
+  expect(fake.requests[2]?.body).toMatchObject({
+    variables: { id: "PR_42", method: "REBASE" },
+  });
+});
+
+test("close comments, closes and deletes the head branch", async () => {
+  const fake = scriptedHttp([{ body: restPull }]);
+
+  await fake.run(
+    PullRequest.close(42, { repository, comment: "Stale", deleteBranch: true }),
+  );
+  expect(detailed(fake.requests)).toEqual([
+    { method: "GET", path: "repos/owner/repo/pulls/42", body: undefined },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/42/comments",
+      body: { body: "Stale" },
+    },
+    {
+      method: "PATCH",
+      path: "repos/owner/repo/pulls/42",
+      body: { state: "closed" },
+    },
+    {
+      method: "DELETE",
+      path: "repos/fork/repo/git/refs/heads/fix/checks",
+      body: undefined,
+    },
+  ]);
+});
+
+test("reopen, comment, lock, unlock and review use their REST endpoints", async () => {
+  const fake = scriptedHttp([]);
+
+  await fake.run(PullRequest.reopen(42, { repository, comment: "Back" }));
+  await fake.run(PullRequest.comment(42, { repository, body: "Thanks" }));
+  await fake.run(PullRequest.lock(42, { repository, reason: "too_heated" }));
+  await fake.run(PullRequest.unlock(42, { repository }));
+  await fake.run(
     PullRequest.review(42, {
       repository,
       event: "request-changes",
       body: "No",
     }),
   );
-  await gh.run(PullRequest.review(42, { repository, event: "approve" }));
-  await gh.run(PullRequest.updateBranch(42, { repository, method: "rebase" }));
-  await gh.run(PullRequest.updateBranch(42, { repository }));
-  expect(gh.args()).toEqual([
-    [
-      "pr",
-      "checkout",
-      "--repo=owner/repo",
-      "--branch=local",
-      "--detach",
-      "--recurse-submodules",
-      "--",
-      "42",
-    ],
-    ["pr", "checkout", "--force", "--", "feature"],
-    ["pr", "lock", "--repo=owner/repo", "--reason=resolved", "--", "42"],
-    ["pr", "unlock", "--repo=owner/repo", "--", "42"],
-    [
-      "pr",
-      "review",
-      "--repo=owner/repo",
-      "--request-changes",
-      "--body=No",
-      "--",
-      "42",
-    ],
-    ["pr", "review", "--repo=owner/repo", "--approve", "--", "42"],
-    ["pr", "update-branch", "--repo=owner/repo", "--rebase", "--", "42"],
-    ["pr", "update-branch", "--repo=owner/repo", "--", "42"],
+  expect(detailed(fake.requests)).toEqual([
+    {
+      method: "PATCH",
+      path: "repos/owner/repo/pulls/42",
+      body: { state: "open" },
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/42/comments",
+      body: { body: "Back" },
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/42/comments",
+      body: { body: "Thanks" },
+    },
+    {
+      method: "PUT",
+      path: "repos/owner/repo/issues/42/lock",
+      body: { lock_reason: "too heated" },
+    },
+    {
+      method: "DELETE",
+      path: "repos/owner/repo/issues/42/lock",
+      body: undefined,
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/pulls/42/reviews",
+      body: { event: "REQUEST_CHANGES", body: "No" },
+    },
   ]);
+});
+
+test("ready and updateBranch run GraphQL mutations with the node ID", async () => {
+  const fake = scriptedHttp([
+    { body: restPull },
+    { body: { data: {} } },
+    { body: restPull },
+    { body: { data: {} } },
+  ]);
+
+  await fake.run(PullRequest.ready(42, { repository, undo: true }));
+  await fake.run(
+    PullRequest.updateBranch(42, { repository, method: "rebase" }),
+  );
+  expect(fake.requests[1]?.body).toMatchObject({
+    query: expect.stringContaining("convertPullRequestToDraft"),
+    variables: { id: "PR_42" },
+  });
+  expect(fake.requests[3]?.body).toMatchObject({
+    query: expect.stringContaining("updatePullRequestBranch"),
+    variables: { id: "PR_42", method: "REBASE" },
+  });
+});
+
+test("diff asks for the diff media type", async () => {
+  const fake = scriptedHttp([{ body: "diff --git a/x b/x\n" }]);
+
+  expect(await fake.run(PullRequest.diff(42, { repository }))).toBe(
+    "diff --git a/x b/x\n",
+  );
+  expect(fake.requests[0]?.headers["accept"]).toBe(
+    "application/vnd.github.diff",
+  );
 });
 
 test("revert returns the new pull request's URL", async () => {
-  const gh = scriptedSpawner([
-    { stdout: "https://github.com/owner/repo/pull/43\n" },
-  ]);
-
-  expect(
-    await gh.run(
-      PullRequest.revert(42, {
-        repository: "owner/repo",
-        title: "Revert",
-        draft: true,
-      }),
-    ),
-  ).toEqual({ url: "https://github.com/owner/repo/pull/43" });
-  expect(gh.args()).toEqual([
-    [
-      "pr",
-      "revert",
-      "--repo=owner/repo",
-      "--title=Revert",
-      "--draft",
-      "--",
-      "42",
-    ],
-  ]);
-});
-
-test("status decodes the current branch and both lists", async () => {
-  const gh = scriptedSpawner([
+  const fake = scriptedHttp([
+    { body: restPull },
     {
-      stdout: JSON.stringify({
-        currentBranch: null,
-        createdBy: [summary],
-        needsReview: [],
-      }),
+      body: {
+        data: {
+          revertPullRequest: {
+            revertPullRequest: { url: "https://github.com/owner/repo/pull/43" },
+          },
+        },
+      },
     },
   ]);
 
-  expect(await gh.run(PullRequest.status())).toEqual({
-    currentBranch: null,
+  expect(
+    await fake.run(
+      PullRequest.revert(42, { repository, title: "Revert", draft: true }),
+    ),
+  ).toEqual({ url: "https://github.com/owner/repo/pull/43" });
+  expect(fake.requests[1]?.body).toMatchObject({
+    variables: { id: "PR_42", title: "Revert", draft: true },
+  });
+});
+
+test("status searches created and review-requested pull requests", async () => {
+  const fake = scriptedHttp([page([summary]), page([])]);
+
+  expect(await fake.run(PullRequest.status({ repository }))).toEqual({
     createdBy: [summary],
     needsReview: [],
   });
-  expect(gh.args()).toEqual([
-    [
-      "pr",
-      "status",
-      "--json=number,title,url,state,isDraft,headRefName,headRefOid",
-    ],
-  ]);
+  expect(fake.requests[0]?.body).toMatchObject({
+    variables: {
+      q: "repo:owner/repo is:pr is:open author:@me sort:created-desc",
+    },
+  });
+  expect(fake.requests[1]?.body).toMatchObject({
+    variables: {
+      q: "repo:owner/repo is:pr is:open review-requested:@me sort:created-desc",
+    },
+  });
 });

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Effect } from "effect";
-import * as Stack from "../src/stack.js";
+import * as Stack from "../src/cli/stack.js";
 import { scriptedSpawner } from "./helpers.js";
 
 test("view decodes gh stack view --json, with optional heads, bases and pull requests", async () => {

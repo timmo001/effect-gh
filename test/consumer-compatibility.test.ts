@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { Effect, Layer, Sink } from "effect";
-import { ChildProcess } from "effect/process";
+import { Effect, Redacted, Schema } from "effect";
 import {
   listNotifications,
   markDone,
@@ -9,22 +8,24 @@ import {
   type Notification,
 } from "../examples/notifications.js";
 import {
-  failedLogs,
   listAttemptJobs,
   listBranchRuns,
   type Run,
 } from "../examples/workflow-runs.js";
-import { GhDecodeError, layer } from "../src/index.js";
-import { fakeSpawner, textStream } from "./helpers.js";
-
-const firstCommand = (commands: ReadonlyArray<ChildProcess.Command>) => {
-  const command = commands[0];
-
-  if (command?._tag !== "StandardCommand")
-    throw new Error("Expected a standard command");
-
-  return command;
-};
+import * as Public from "../src/index.js";
+import {
+  Api,
+  GitHub,
+  GitHubDecodeError,
+  GitHubFileError,
+  GitHubGraphQLError,
+  GitHubHttpError,
+  GitHubInvalidOptionsError,
+  GitHubNetworkError,
+  GitHubTimeoutError,
+  layer,
+} from "../src/index.js";
+import { scriptedHttp } from "./helpers.js";
 
 const notification = {
   id: "123",
@@ -59,57 +60,96 @@ const run = {
   html_url: "https://github.com/owner/repo/actions/runs/42",
 } satisfies Run;
 
-test("notification lists preserve nullable URLs and report only the fetched page count", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const threads = Array.from({ length: 50 }, (_, index) => ({
-        ...notification,
-        id: String(index),
-      }));
-
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(threads)),
-      });
-
-      const result = yield* listNotifications({
-        all: true,
-        participating: true,
-        since: "2026-09-09T12:00:00Z",
-      }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer))));
-
-      expect(result).toEqual({ threads, fetchedCount: 50, mayHaveMore: true });
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "GET",
-        "--",
-        "notifications?per_page=50&all=true&participating=true&since=2026-09-09T12%3A00%3A00Z",
-      ]);
-    }),
+test("the public surface exports the service, layers and tagged errors", () => {
+  expect(Object.keys(Public)).toEqual(
+    expect.arrayContaining([
+      "GitHub",
+      "layer",
+      "layerHttpClient",
+      "Api",
+      "Graphql",
+      "Attachment",
+      "GitHubHttpError",
+      "GitHubGraphQLError",
+      "GitHubNetworkError",
+      "GitHubTimeoutError",
+      "GitHubDecodeError",
+      "GitHubInvalidOptionsError",
+      "GitHubFileError",
+      "isTransient",
+      "rateLimitWait",
+    ]),
   );
+  expect(GitHub.retryTransient).toBeFunction();
+  expect(
+    layer({ token: Redacted.make("token"), timeout: "30 seconds" }),
+  ).toBeDefined();
 });
 
-test("notification schemas reject non-string subject URLs at the Gh boundary", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream(
-          JSON.stringify([
-            {
-              ...notification,
-              subject: { ...notification.subject, url: 42 },
-            },
-          ]),
-        ),
-      });
+test("error tags are stable", () => {
+  expect(
+    [
+      new GitHubHttpError({
+        status: 404,
+        method: "GET",
+        url: "https://api.github.com/x",
+        message: "Not Found",
+        documentationUrl: null,
+        retryAfter: null,
+        rateLimit: null,
+      }),
+      new GitHubGraphQLError({ errors: [] }),
+      new GitHubNetworkError({ cause: "x" }),
+      new GitHubTimeoutError({ timeoutMs: 1 }),
+      new GitHubDecodeError({ cause: "x" }),
+      new GitHubInvalidOptionsError({ cause: "x" }),
+      new GitHubFileError({ path: "a", cause: "x" }),
+    ].map((error) => error._tag),
+  ).toEqual([
+    "GitHubHttpError",
+    "GitHubGraphQLError",
+    "GitHubNetworkError",
+    "GitHubTimeoutError",
+    "GitHubDecodeError",
+    "GitHubInvalidOptionsError",
+    "GitHubFileError",
+  ]);
+});
 
-      const error = yield* listNotifications().pipe(
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        Effect.flip,
-      );
+test("notification lists preserve nullable URLs and report only the fetched page count", async () => {
+  const threads = Array.from({ length: 50 }, (_, index) => ({
+    ...notification,
+    id: String(index),
+  }));
 
-      expect(error).toBeInstanceOf(GhDecodeError);
+  const fake = scriptedHttp([{ body: threads }]);
+
+  const result = await fake.run(
+    listNotifications({
+      all: true,
+      participating: true,
+      since: "2026-09-09T12:00:00Z",
     }),
+  );
+
+  expect(result).toEqual({ threads, fetchedCount: 50, mayHaveMore: true });
+  expect(fake.requests[0]).toMatchObject({
+    method: "GET",
+    path: "notifications?per_page=50&all=true&participating=true&since=2026-09-09T12%3A00%3A00Z",
+  });
+});
+
+test("notification schemas reject non-string subject URLs at the GitHub boundary", async () => {
+  const fake = scriptedHttp([
+    {
+      body: [
+        { ...notification, subject: { ...notification.subject, url: 42 } },
+      ],
+    },
+  ]);
+
+  expect(await fake.fail(listNotifications())).toBeInstanceOf(
+    GitHubDecodeError,
   );
 });
 
@@ -117,188 +157,127 @@ test.each([
   { method: "PATCH", action: markRead },
   { method: "DELETE", action: markDone },
 ])(
-  "notification $method accepts empty 204-style output without decoding JSON",
+  "notification $method accepts an empty 204 response without decoding JSON",
   async ({ method, action }) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner();
-        const request = action("thread/123");
-        expect(fake.commands).toHaveLength(0);
-        expect(
-          yield* request.pipe(
-            Effect.provide(
-              layer({ stdin: "unused body" }).pipe(Layer.provide(fake.layer)),
-            ),
-          ),
-        ).toEqual({ stdout: "", stderr: "", exitCode: 0 });
-        expect(fake.commands).toHaveLength(1);
-        const command = firstCommand(fake.commands);
-        expect(command.args).toEqual([
-          "api",
-          "--method",
-          method,
-          "--allow-escape-sequences",
-          "--",
-          "notifications/threads/thread%2F123",
-        ]);
-        expect(command.options.stdin).toBe("ignore");
-      }),
-    );
+    const fake = scriptedHttp([{ status: 204, body: "" }]);
+
+    expect((await fake.run(action("thread/123"))).status).toBe(204);
+    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests[0]).toMatchObject({
+      method,
+      path: "notifications/threads/thread%2F123",
+      body: undefined,
+    });
   },
 );
 
 test.each([true, false])(
-  "notification ignored=%s sends a boolean JSON body and accepts empty output",
+  "notification ignored=%s sends a boolean JSON body",
   async (ignored) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        let stdin = "";
+    const fake = scriptedHttp([{ status: 204, body: "" }]);
 
-        const fake = yield* fakeSpawner({
-          stdin: Sink.forEach((chunk: Uint8Array) =>
-            Effect.sync(() => {
-              stdin += new TextDecoder().decode(chunk);
-            }),
-          ),
-        });
+    await fake.run(setIgnored("123", ignored));
 
-        const request = setIgnored("123", ignored);
-        expect(fake.commands).toHaveLength(0);
-        expect(
-          yield* request.pipe(
-            Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          ),
-        ).toEqual({ stdout: "", stderr: "", exitCode: 0 });
-        expect(stdin).toBe(JSON.stringify({ ignored }));
-        expect(fake.commands).toHaveLength(1);
-        expect(firstCommand(fake.commands).args).toEqual([
-          "api",
-          "--method",
-          "PUT",
-          "--input",
-          "-",
-          "--allow-escape-sequences",
-          "--",
-          "notifications/threads/123/subscription",
-        ]);
-      }),
-    );
+    expect(fake.requests[0]).toMatchObject({
+      method: "PUT",
+      path: "notifications/threads/123/subscription",
+      body: { ignored },
+    });
   },
 );
 
 test("workflow pages preserve envelopes and attempts while selecting both branch and SHA", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const previousAttempt = { ...run, run_attempt: 1 };
+  const previousAttempt = { ...run, run_attempt: 1 };
 
-      const pages = [
-        {
-          total_count: 6,
-          workflow_runs: [
-            previousAttempt,
-            { ...run, id: 43, head_sha: "b".repeat(40) },
-          ],
-        },
-        {
-          total_count: 6,
-          workflow_runs: [
-            run,
-            { ...run, id: 44, head_branch: null },
-            { ...run, id: 45, head_branch: "main" },
-          ],
-        },
-      ];
+  const pages = [
+    {
+      total_count: 6,
+      workflow_runs: [
+        previousAttempt,
+        { ...run, id: 43, head_sha: "b".repeat(40) },
+      ],
+    },
+    {
+      total_count: 6,
+      workflow_runs: [
+        run,
+        { ...run, id: 44, head_branch: null },
+        { ...run, id: 45, head_branch: "main" },
+      ],
+    },
+  ];
 
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(pages)),
-      });
+  const fake = scriptedHttp([
+    {
+      body: pages[0],
+      headers: {
+        link: `<https://api.github.com/repositories/1/actions/runs?page=2>; rel="next"`,
+      },
+    },
+    { body: pages[1] },
+  ]);
 
-      const result = yield* listBranchRuns(
-        "owner/repo",
-        "feature/sdk",
-        sha,
-      ).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer))));
-
-      expect(result).toEqual({ pages, runs: [previousAttempt, run] });
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "GET",
-        "--hostname=github.com",
-        "--paginate",
-        "--slurp",
-        "--",
-        `repos/owner/repo/actions/runs?branch=feature%2Fsdk&head_sha=${sha}&per_page=100`,
-      ]);
-    }),
+  const result = await fake.run(
+    listBranchRuns("owner/repo", "feature/sdk", sha),
   );
+
+  expect(result).toEqual({ pages, runs: [previousAttempt, run] });
+  expect(fake.requests[0]).toMatchObject({
+    method: "GET",
+    host: "api.github.com",
+    path: `repos/owner/repo/actions/runs?branch=feature%2Fsdk&head_sha=${sha}&per_page=100`,
+  });
+  expect(fake.requests).toHaveLength(2);
 });
 
 test("attempt jobs retain page shapes, optional steps and nullable conclusions", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const job = {
-        id: 10,
-        name: "Build",
-        conclusion: null,
-        html_url: `${run.html_url}/job/10`,
-      };
+  const job = {
+    id: 10,
+    name: "Build",
+    conclusion: null,
+    html_url: `${run.html_url}/job/10`,
+  };
 
-      const failed = {
-        ...job,
-        id: 11,
-        conclusion: "failure",
-        steps: [
-          { number: 1, name: "Compile", conclusion: "failure" },
-          { number: 2, name: "Upload", conclusion: null },
-        ],
-      };
+  const failed = {
+    ...job,
+    id: 11,
+    conclusion: "failure",
+    steps: [
+      { number: 1, name: "Compile", conclusion: "failure" },
+      { number: 2, name: "Upload", conclusion: null },
+    ],
+  };
 
-      const pages = [{ jobs: [job] }, { jobs: [failed] }];
+  const pages = [{ jobs: [job] }, { jobs: [failed] }];
 
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(pages)),
-      });
+  const fake = scriptedHttp([
+    {
+      body: pages[0],
+      headers: {
+        link: `<https://api.github.com/repositories/1/actions/runs/42/attempts/2/jobs?page=2>; rel="next"`,
+      },
+    },
+    { body: pages[1] },
+  ]);
 
-      expect(
-        yield* listAttemptJobs("owner/repo", run).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        ),
-      ).toEqual({ pages, jobs: [job, failed] });
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "GET",
-        "--hostname=github.com",
-        "--paginate",
-        "--slurp",
-        "--",
-        "repos/owner/repo/actions/runs/42/attempts/2/jobs?per_page=100",
-      ]);
-    }),
+  expect(await fake.run(listAttemptJobs("owner/repo", run))).toEqual({
+    pages,
+    jobs: [job, failed],
+  });
+  expect(fake.requests[0]?.path).toBe(
+    "repos/owner/repo/actions/runs/42/attempts/2/jobs?per_page=100",
   );
 });
 
-test("failed logs select the same run attempt and preserve plain text", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const logs = "Build\tCompile\terror: check failed\n";
-      const fake = yield* fakeSpawner({ stdout: textStream(logs) });
-      expect(
-        yield* failedLogs("owner/repo", run).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        ),
-      ).toBe(logs);
-      expect(firstCommand(fake.commands).args).toEqual([
-        "run",
-        "view",
-        "42",
-        "--repo",
-        "github.com/owner/repo",
-        "--log-failed",
-        "--attempt",
-        "2",
-      ]);
-    }),
-  );
+test("Api helpers are usable as public effects", async () => {
+  const fake = scriptedHttp([{ body: { id: 1 } }]);
+
+  expect(
+    await fake.run(
+      Api.json(
+        { endpoint: "repos/o/r", method: "GET" },
+        Schema.Struct({ id: Schema.Int }),
+      ).pipe(Effect.map((value) => value.id)),
+    ),
+  ).toBe(1);
 });

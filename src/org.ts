@@ -1,20 +1,21 @@
-import { Effect } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
+import { Effect, Schema } from "effect";
+import * as Api from "./api.js";
+import type { GitHubError } from "./errors.js";
+import type { GitHub } from "./http.js";
 
-/** The logins of your organizations, up to `limit` (30 by default). gh prints one per line. */
+const RestOrg = Schema.Struct({ login: Schema.String });
+
+/** The logins of your organizations, up to `limit` (30 by default). */
 export const list = Effect.fn("Org.list")(function* (
   input: { readonly limit?: number } = {},
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-
-  const output = yield* gh.execute(
-    ["org", "list", "--limit", String(input.limit ?? 30)],
-    options,
+): Effect.fn.Return<ReadonlyArray<string>, GitHubError, GitHub> {
+  const pages = yield* Api.pages(
+    { endpoint: "user/orgs", method: "GET", query: { per_page: 100 } },
+    Schema.Array(RestOrg),
   );
 
-  return output.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "");
+  return pages
+    .flat()
+    .map((org) => org.login)
+    .slice(0, input.limit ?? 30);
 });

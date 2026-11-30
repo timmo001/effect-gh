@@ -1,7 +1,8 @@
 import { NodeServices } from "@effect/platform-node";
 import { Effect, FileSystem, Layer, Match, Path, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { Api, Gh, Release, layer } from "../src/index.js";
+import { Api, Auth } from "../src/index.js";
+import { Gh, Release, layer } from "../src/cli/index.js";
 
 /**
  * Snapshot the parts of gh this SDK relies on: the help of every wrapped
@@ -645,8 +646,11 @@ const ghLayer = (executable: string) =>
     },
   });
 
-// Downloads and source reads run through the installed, authenticated gh.
+// Downloads run through the installed, authenticated gh, and source reads
+// through the API with that gh's token.
 const installedGh = layer().pipe(Layer.provide(NodeServices.layer));
+
+const githubApi = Auth.layerFromGhCli().pipe(Layer.provide(NodeServices.layer));
 
 const program = Effect.gen(function* () {
   if (options.tool === "gh") {
@@ -669,7 +673,7 @@ const program = Effect.gen(function* () {
 
   // Read first, so source that no longer matches leaves the snapshot alone.
   const source = yield* stackSourceSnapshot(tag).pipe(
-    Effect.provide(installedGh),
+    Effect.provide(githubApi),
   );
 
   yield* writeSnapshots(options, executable);

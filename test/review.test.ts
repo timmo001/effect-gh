@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { Effect } from "effect";
-import { GhInvalidOptionsError } from "../src/errors.js";
+import { GitHubInvalidOptionsError } from "../src/errors.js";
 import * as Review from "../src/review.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
 const comment = {
   id: "PRRC_1",
@@ -27,8 +27,8 @@ const thread = (id: string, isResolved: boolean) => ({
 const threadsPage = (
   nodes: ReadonlyArray<ReturnType<typeof thread>>,
   endCursor: string | null,
-) =>
-  JSON.stringify({
+) => ({
+  body: {
     data: {
       repository: {
         pullRequest: {
@@ -39,12 +39,13 @@ const threadsPage = (
         },
       },
     },
-  });
+  },
+});
 
 test("threads follow the cursor, flatten comments and filter resolved ones", async () => {
-  const fake = scriptedSpawner([
-    { stdout: threadsPage([thread("T1", true)], "c1") },
-    { stdout: threadsPage([thread("T2", false)], null) },
+  const fake = scriptedHttp([
+    threadsPage([thread("T1", true)], "c1"),
+    threadsPage([thread("T2", false)], null),
   ]);
 
   const result = await fake.run(
@@ -56,70 +57,75 @@ test("threads follow the cursor, flatten comments and filter resolved ones", asy
   );
 
   expect(result).toEqual([{ ...thread("T2", false), comments: [comment] }]);
-  expect(fake.args()[0]).toContain("--hostname=github.example");
-  expect(fake.stdins.map((stdin) => JSON.parse(stdin).variables)).toEqual([
+  expect(fake.requests.map((request) => request.host)).toEqual([
+    "github.example",
+    "github.example",
+  ]);
+  expect(fake.requests.map((request) => request.body.variables)).toEqual([
     { owner: "owner", name: "repo", number: 7, after: null },
     { owner: "owner", name: "repo", number: 7, after: "c1" },
   ]);
 });
 
-test("list returns reviews with pending ones' null submittedAt", async () => {
-  const review = {
-    id: "PRR_1",
-    databaseId: 1,
-    author: null,
-    state: "PENDING",
-    body: "",
-    submittedAt: null,
-    url: "https://github.com/owner/repo/pull/1#pullrequestreview-1",
-  };
-
-  const fake = scriptedSpawner([
+test("list maps REST reviews, with pending ones' null submittedAt", async () => {
+  const fake = scriptedHttp([
     {
-      stdout: JSON.stringify({
-        data: {
-          repository: {
-            pullRequest: {
-              reviews: {
-                nodes: [review],
-                pageInfo: { hasNextPage: false, endCursor: null },
-              },
-            },
-          },
+      body: [
+        {
+          id: 1,
+          node_id: "PRR_1",
+          user: { login: "octocat" },
+          state: "PENDING",
+          body: null,
+          submitted_at: null,
+          html_url: "https://github.com/owner/repo/pull/1#pullrequestreview-1",
         },
-      }),
+      ],
     },
   ]);
 
   expect(
     await fake.run(Review.list({ repo: "owner/repo", number: 1 })),
-  ).toEqual([review]);
+  ).toEqual([
+    {
+      id: "PRR_1",
+      databaseId: 1,
+      author: { login: "octocat" },
+      state: "PENDING",
+      body: "",
+      submittedAt: null,
+      url: "https://github.com/owner/repo/pull/1#pullrequestreview-1",
+    },
+  ]);
+  expect(fake.requests[0]?.path).toBe(
+    "repos/owner/repo/pulls/1/reviews?per_page=100",
+  );
 });
 
 test("reply, resolve and unresolve send their mutations", async () => {
-  const fake = scriptedSpawner([
+  const fake = scriptedHttp([
     {
-      stdout: JSON.stringify({
+      body: {
         data: {
           addPullRequestReviewThreadReply: {
             comment: { id: "PRRC_2", url: "https://example/2" },
           },
         },
-      }),
+      },
     },
     {
-      stdout: JSON.stringify({
+      body: {
         data: {
           resolveReviewThread: { thread: { id: "T1", isResolved: true } },
         },
-      }),
+      },
     },
     {
-      stdout: JSON.stringify({
+      body: {
         data: {
           unresolveReviewThread: { thread: { id: "T1", isResolved: false } },
         },
-      }),
+      },
     },
   ]);
 
@@ -135,21 +141,21 @@ test("reply, resolve and unresolve send their mutations", async () => {
     isResolved: false,
   });
 
-  const requests = fake.stdins.map((stdin) => JSON.parse(stdin));
+  const requests = fake.requests.map((request) => request.body);
   expect(requests[0].variables).toEqual({ threadId: "T1", body: "Done" });
   expect(requests[1].query).toContain("resolveReviewThread(");
   expect(requests[2].query).toContain("unresolveReviewThread(");
 });
 
 test("submit posts inline comments with sides and multi-line ranges", async () => {
-  const fake = scriptedSpawner([
+  const fake = scriptedHttp([
     {
-      stdout: JSON.stringify({
+      body: {
         id: 5,
         node_id: "PRR_5",
         state: "CHANGES_REQUESTED",
         html_url: "https://github.com/owner/repo/pull/3#pullrequestreview-5",
-      }),
+      },
     },
   ]);
 
@@ -172,16 +178,9 @@ test("submit posts inline comments with sides and multi-line ranges", async () =
     state: "CHANGES_REQUESTED",
     url: "https://github.com/owner/repo/pull/3#pullrequestreview-5",
   });
-  expect(fake.args()[0]).toEqual([
-    "api",
-    "--method",
-    "POST",
-    "--input",
-    "-",
-    "--",
-    "repos/owner/repo/pulls/3/reviews",
-  ]);
-  expect(JSON.parse(fake.stdins[0] ?? "")).toEqual({
+  expect(fake.requests[0]?.method).toBe("POST");
+  expect(fake.requests[0]?.path).toBe("repos/owner/repo/pulls/3/reviews");
+  expect(fake.requests[0]?.body).toEqual({
     event: "REQUEST_CHANGES",
     body: "See inline",
     comments: [
@@ -198,15 +197,15 @@ test("submit posts inline comments with sides and multi-line ranges", async () =
   });
 });
 
-test("invalid selectors fail before spawning", async () => {
-  const fake = scriptedSpawner([]);
+test("invalid selectors fail before any request", async () => {
+  const fake = scriptedHttp([]);
 
   for (const request of [
     Review.threads({ repo: "--help", number: 1 }).pipe(Effect.asVoid),
     Review.list({ repo: "owner/repo", number: 0 }).pipe(Effect.asVoid),
     Review.resolve({ threadId: "" }).pipe(Effect.asVoid),
   ])
-    expect(await fake.fail(request)).toBeInstanceOf(GhInvalidOptionsError);
+    expect(await fake.fail(request)).toBeInstanceOf(GitHubInvalidOptionsError);
 
-  expect(fake.commands).toHaveLength(0);
+  expect(fake.requests).toHaveLength(0);
 });

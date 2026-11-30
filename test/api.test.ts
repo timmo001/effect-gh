@@ -2,282 +2,198 @@ import { expect, test } from "bun:test";
 import {
   Context,
   Effect,
-  Layer,
+  Predicate,
   Schema,
   SchemaTransformation,
-  Sink,
 } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Api from "../src/api.js";
-import { GhDecodeError, type GhError } from "../src/errors.js";
-import { Gh, layer } from "../src/gh.js";
-import { fakeSpawner, scriptedSpawner, textStream } from "./helpers.js";
+import { GitHubHttpError, type GitHubError } from "../src/errors.js";
+import type { GitHub } from "../src/http.js";
+import { scriptedHttp } from "./helpers.js";
 
-const firstCommand = (commands: ReadonlyArray<ChildProcess.Command>) => {
-  const command = commands[0];
+test("raw sends an explicit method, JSON body, literal headers and the Enterprise host", async () => {
+  const fake = scriptedHttp([{ body: "plain response" }]);
 
-  if (command?._tag !== "StandardCommand")
-    throw new Error("Expected a standard command");
+  const body = {
+    title: "@private-file",
+    enabled: false,
+    count: 3,
+    nested: [null, "{owner}"],
+  };
 
-  return command;
-};
-
-test("raw sends an explicit method, JSON stdin, literal headers and inherited Gh options", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      let stdin = "";
-
-      const fake = yield* fakeSpawner({
-        stdout: textStream("plain response"),
-        stderr: textStream("diagnostic"),
-        stdin: Sink.forEach((chunk: Uint8Array) =>
-          Effect.sync(() => {
-            stdin += new TextDecoder().decode(chunk);
-          }),
-        ),
-      });
-
-      const body = {
-        title: "@private-file",
-        enabled: false,
-        count: 3,
-        nested: [null, "{owner}"],
-      };
-
-      const request = Api.raw({
-        endpoint: "repos/{owner}/{repo}/issues",
-        method: "POST",
-        hostname: "git.example.test",
-        headers: { Accept: "application/vnd.github+json", "X-Value": "--jq ." },
-        query: { title: "@private-file" },
-        body,
-        options: { cwd: "/override" },
-      });
-
-      expect(fake.commands).toHaveLength(0);
-      expect(
-        yield* request.pipe(
-          Effect.provide(
-            layer({
-              executable: "custom-gh",
-              cwd: "/default",
-              env: { GH_TOKEN: "fixture" },
-              stdin: "inherited body",
-            }).pipe(Layer.provide(fake.layer)),
-          ),
-        ),
-      ).toEqual({
-        stdout: "plain response",
-        stderr: "diagnostic",
-        exitCode: 0,
-      });
-      expect(stdin).toBe(JSON.stringify(body));
-      const command = firstCommand(fake.commands);
-      expect(command.command).toBe("custom-gh");
-      expect(command.args).toEqual([
-        "api",
-        "--method",
-        "POST",
-        "--hostname=git.example.test",
-        "--header=Accept: application/vnd.github+json",
-        "--header=X-Value: --jq .",
-        "--input",
-        "-",
-        "--allow-escape-sequences",
-        "--",
-        "repos/{owner}/{repo}/issues?title=%40private-file",
-      ]);
-      expect(command.options).toMatchObject({
-        cwd: "/override",
-        stdin: "pipe",
-        env: { GH_TOKEN: "fixture" },
-      });
-      expect(fake.releases()).toBe(1);
+  const response = await fake.run(
+    Api.raw({
+      endpoint: "repos/o/r/issues",
+      method: "POST",
+      hostname: "git.example.test",
+      headers: { Accept: "application/vnd.github.raw", "X-Value": "--jq ." },
+      query: { title: "@private-file" },
+      body,
     }),
   );
+
+  expect(response.text).toBe("plain response");
+  expect(fake.requests).toHaveLength(1);
+
+  const [request] = fake.requests;
+
+  expect(request).toMatchObject({
+    method: "POST",
+    host: "git.example.test",
+    path: "api/v3/repos/o/r/issues?title=%40private-file",
+    body,
+  });
+  expect(request?.headers).toMatchObject({
+    accept: "application/vnd.github.raw",
+    "x-value": "--jq .",
+    authorization: "Bearer test-token",
+  });
 });
 
 test.each([...Api.Method.literals])(
-  "raw preserves explicit %s and disables inherited stdin for empty responses",
+  "raw preserves explicit %s and returns empty responses",
   async (method) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner();
+    const fake = scriptedHttp([{ body: "" }]);
 
-        const output = yield* Api.raw({ endpoint: "repos/o/r", method }).pipe(
-          Effect.provide(
-            layer({ stdin: "do not send" }).pipe(Layer.provide(fake.layer)),
-          ),
-        );
+    const response = await fake.run(Api.raw({ endpoint: "repos/o/r", method }));
 
-        expect(output).toEqual({ stdout: "", stderr: "", exitCode: 0 });
-        const command = firstCommand(fake.commands);
-        expect(command.args).toEqual([
-          "api",
-          "--method",
-          method,
-          "--allow-escape-sequences",
-          "--",
-          "repos/o/r",
-        ]);
-        expect(command.options.stdin).toBe("ignore");
-      }),
-    );
+    expect(response).toMatchObject({ status: 200, text: "" });
+    expect(fake.requests[0]).toMatchObject({
+      method,
+      host: "api.github.com",
+      path: "repos/o/r",
+      body: undefined,
+    });
   },
 );
 
-test.each([
-  ["search/issues", "search/issues?"],
-  ["repos/o/r&", "repos/o/r&?"],
-  ["search/issues?existing=1", "search/issues?existing=1&"],
-  ["search/issues?", "search/issues?"],
-  ["search/issues?existing=1&", "search/issues?existing=1&"],
-  ["--include", "--include?"],
-])("query values are encoded literally on %s", async (endpoint, prefix) => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
-      yield* Api.raw({
-        endpoint,
-        method: "GET",
-        query: {
-          "q&x": "@file {owner} +&=# 世界",
-          labels: ["true", "null"],
-          page: 2,
-          archived: false,
-        },
-      }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer))));
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "GET",
-        "--allow-escape-sequences",
-        "--",
-        `${prefix}q%26x=%40file%20%7Bowner%7D%20%2B%26%3D%23%20%E4%B8%96%E7%95%8C&labels=true&labels=null&page=2&archived=false`,
-      ]);
-    }),
+test("empty, text and headers return the matching part of the response", async () => {
+  const fake = scriptedHttp([
+    { status: 204, body: "" },
+    { body: "file contents\n", headers: { "content-type": "text/plain" } },
+    { headers: { ETag: 'W/"one"', "X-RateLimit-Remaining": "7" } },
+  ]);
+
+  await fake.run(
+    Api.empty({ endpoint: "notifications/threads/1", method: "PATCH" }),
   );
+
+  expect(
+    await fake.run(Api.text({ endpoint: "repos/o/r/readme", method: "GET" })),
+  ).toBe("file contents\n");
+
+  const headers = await fake.run(
+    Api.headers({ endpoint: "repos/o/r", method: "HEAD" }),
+  );
+
+  expect(headers).toMatchObject({
+    etag: 'W/"one"',
+    "x-ratelimit-remaining": "7",
+  });
+  expect(fake.requests.map((request) => request.method)).toEqual([
+    "PATCH",
+    "GET",
+    "HEAD",
+  ]);
 });
 
-test("query is inserted before fragments and empty arrays add no parameters", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
-      yield* Api.raw({
-        endpoint: "search/issues?existing=1#fragment?",
-        method: "GET",
-        query: { q: "x", omit: [] },
-      }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer))));
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "GET",
-        "--allow-escape-sequences",
-        "--",
-        "search/issues?existing=1&q=x#fragment?",
-      ]);
+test("query values are encoded, appended to an existing query and empty arrays add nothing", async () => {
+  const fake = scriptedHttp([]);
+
+  await fake.run(
+    Api.raw({
+      endpoint: "search/issues?existing=1",
+      method: "GET",
+      query: {
+        "q&x": "@file {owner} +&=# 世界",
+        labels: ["true", "null"],
+        page: 2,
+        archived: false,
+        omit: [],
+      },
     }),
+  );
+
+  expect(fake.requests[0]?.path).toBe(
+    "search/issues?existing=1&q%26x=%40file+%7Bowner%7D+%2B%26%3D%23+%E4%B8%96%E7%95%8C&labels=true&labels=null&page=2&archived=false",
   );
 });
 
 test("null is an explicit JSON body", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      let stdin = "";
+  const fake = scriptedHttp([]);
 
-      const fake = yield* fakeSpawner({
-        stdin: Sink.forEach((chunk: Uint8Array) =>
-          Effect.sync(() => {
-            stdin += new TextDecoder().decode(chunk);
-          }),
-        ),
-      });
+  await fake.run(Api.raw({ endpoint: "endpoint", method: "PUT", body: null }));
 
-      yield* Api.raw({ endpoint: "endpoint", method: "PUT", body: null }).pipe(
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-      );
-      expect(stdin).toBe("null");
-      expect(firstCommand(fake.commands).args).toContain("--input");
-    }),
-  );
+  expect(fake.requests[0]?.body).toBeNull();
 });
 
 test.each(["not JSON", '{"id":"wrong"}', ""])(
   "json rejects malformed, mismatched or empty output: %s",
-  async (stdout) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({ stdout: textStream(stdout) });
+  async (body) => {
+    const fake = scriptedHttp([{ body }]);
 
-        const error = yield* Api.json(
-          { endpoint: "endpoint", method: "GET" },
-          Schema.Struct({ id: Schema.Int }),
-        ).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          Effect.flip,
-        );
-
-        expect(error).toBeInstanceOf(GhDecodeError);
-        expect(fake.commands).toHaveLength(1);
-      }),
+    const error = await fake.fail(
+      Api.json(
+        { endpoint: "endpoint", method: "GET" },
+        Schema.Struct({ id: Schema.Int }),
+      ),
     );
+
+    expect(error._tag).toBe("GitHubDecodeError");
+    expect(fake.requests).toHaveLength(1);
   },
 );
 
 test("json decodes a mutation response", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({ stdout: textStream('{"id":42}') });
-      expect(
-        yield* Api.json(
-          { endpoint: "endpoint", method: "PATCH", body: { title: "updated" } },
-          Schema.Struct({ id: Schema.Int }),
-        ).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-      ).toEqual({ id: 42 });
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "PATCH",
-        "--input",
-        "-",
-        "--",
-        "endpoint",
-      ]);
-    }),
-  );
+  const fake = scriptedHttp([{ body: { id: 42 } }]);
+
+  expect(
+    await fake.run(
+      Api.json(
+        { endpoint: "endpoint", method: "PATCH", body: { title: "updated" } },
+        Schema.Struct({ id: Schema.Int }),
+      ),
+    ),
+  ).toEqual({ id: 42 });
+  expect(fake.requests[0]).toMatchObject({
+    method: "PATCH",
+    path: "endpoint",
+    body: { title: "updated" },
+  });
 });
 
-test("pages preserves arrays of records as separate pages", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const output = [[{ id: 1 }, { id: 2 }], [{ id: 3 }], []];
+test("pages follows Link headers and preserves arrays as separate pages", async () => {
+  const output = [[{ id: 1 }, { id: 2 }], [{ id: 3 }], []];
 
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(output)),
-      });
+  const fake = scriptedHttp([
+    {
+      body: output[0],
+      headers: {
+        link: '<https://api.github.com/repos/o/r/issues?per_page=2&page=2>; rel="next"',
+      },
+    },
+    {
+      body: output[1],
+      headers: {
+        link: '<https://api.github.com/repos/o/r/issues?per_page=2&page=3>; rel="next"',
+      },
+    },
+    { body: output[2] },
+  ]);
 
-      const result = yield* Api.pages(
-        { endpoint: "repos/o/r/issues", method: "GET", query: { per_page: 2 } },
-        Schema.Array(Schema.Struct({ id: Schema.Int })),
-      ).pipe(
-        Effect.provide(
-          layer({ stdin: "ignored" }).pipe(Layer.provide(fake.layer)),
-        ),
-      );
-
-      expect(result).toEqual(output);
-      expect(firstCommand(fake.commands).args).toEqual([
-        "api",
-        "--method",
-        "GET",
-        "--paginate",
-        "--slurp",
-        "--",
-        "repos/o/r/issues?per_page=2",
-      ]);
-      expect(firstCommand(fake.commands).options.stdin).toBe("ignore");
-    }),
+  const result = await fake.run(
+    Api.pages(
+      { endpoint: "repos/o/r/issues", method: "GET", query: { per_page: 2 } },
+      Schema.Array(Schema.Struct({ id: Schema.Int })),
+    ),
   );
+
+  expect(result).toEqual(output);
+  expect(fake.requests.map((request) => request.path)).toEqual([
+    "repos/o/r/issues?per_page=2",
+    "repos/o/r/issues?per_page=2&page=2",
+    "repos/o/r/issues?per_page=2&page=3",
+  ]);
 });
 
 test("pages preserves object envelopes and rejects an invalid page", async () => {
@@ -286,39 +202,36 @@ test("pages preserves object envelopes and rejects an invalid page", async () =>
     items: Schema.Array(Schema.Struct({ id: Schema.Int })),
   });
 
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const output = [
-        { total_count: 2, items: [{ id: 1 }] },
-        { total_count: 2, items: [{ id: 2 }] },
-      ];
+  const next = {
+    link: '<https://api.github.com/search/issues?page=2>; rel="next"',
+  };
 
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(output)),
-      });
+  const output = [
+    { total_count: 2, items: [{ id: 1 }] },
+    { total_count: 2, items: [{ id: 2 }] },
+  ];
 
-      expect(
-        yield* Api.pages(
-          { endpoint: "search/issues", method: "GET" },
-          page,
-        ).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-      ).toEqual(output);
+  const fake = scriptedHttp([
+    { body: output[0], headers: next },
+    { body: output[1] },
+  ]);
 
-      const invalid = yield* fakeSpawner({
-        stdout: textStream('[{"total_count":2,"items":[]},{"items":[]}]'),
-      });
+  expect(
+    await fake.run(
+      Api.pages({ endpoint: "search/issues", method: "GET" }, page),
+    ),
+  ).toEqual(output);
 
-      expect(
-        yield* Api.pages(
-          { endpoint: "search/issues", method: "GET" },
-          page,
-        ).pipe(
-          Effect.provide(layer().pipe(Layer.provide(invalid.layer))),
-          Effect.flip,
-        ),
-      ).toBeInstanceOf(GhDecodeError);
-    }),
+  const invalid = scriptedHttp([
+    { body: output[0], headers: next },
+    { body: { items: [] } },
+  ]);
+
+  const error = await invalid.fail(
+    Api.pages({ endpoint: "search/issues", method: "GET" }, page),
   );
+
+  expect(error._tag).toBe("GitHubDecodeError");
 });
 
 test("json and pages preserve schema decoding service requirements", async () => {
@@ -336,68 +249,48 @@ test("json and pages preserve schema decoding service requirements", async () =>
     ),
   );
 
-  const single: Effect.Effect<string, GhError, Gh | Prefix> = Api.json(
+  const single: Effect.Effect<string, GitHubError, GitHub | Prefix> = Api.json(
     { endpoint: "endpoint", method: "GET" },
     schema,
   );
 
   const multiple: Effect.Effect<
     ReadonlyArray<string>,
-    GhError,
-    Gh | Prefix
+    GitHubError,
+    GitHub | Prefix
   > = Api.pages({ endpoint: "endpoint", method: "GET" }, schema);
 
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const one = yield* fakeSpawner({ stdout: textStream('"one"') });
-      const many = yield* fakeSpawner({ stdout: textStream('["one","two"]') });
-      expect(
-        yield* single.pipe(
-          Effect.provide(layer().pipe(Layer.provide(one.layer))),
-        ),
-      ).toBe("prefix-one");
-      expect(
-        yield* multiple.pipe(
-          Effect.provide(layer().pipe(Layer.provide(many.layer))),
-        ),
-      ).toEqual(["prefix-one", "prefix-two"]);
-    }).pipe(Effect.provideService(Prefix, { value: "prefix-" })),
+  const provide = Effect.provideService(Prefix, { value: "prefix-" });
+
+  expect(await scriptedHttp([{ body: '"one"' }]).run(provide(single))).toBe(
+    "prefix-one",
   );
+  expect(
+    await scriptedHttp([{ body: '"two"' }]).run(provide(multiple)),
+  ).toEqual(["prefix-two"]);
 });
 
-test("invalid query encoding and cyclic or non-finite JSON fail lazily before spawning", async () => {
+test("invalid query values and non-JSON bodies fail before sending", async () => {
   const cyclic: Record<string, Schema.Json> = {};
   cyclic.self = cyclic;
 
   const requests: ReadonlyArray<Api.Request> = [
-    { endpoint: "endpoint", method: "GET", query: { q: "\ud800" } },
-    { endpoint: "endpoint", method: "GET", query: { "\ud800": "q" } },
     { endpoint: "endpoint", method: "GET", query: { n: Infinity } },
     { endpoint: "endpoint", method: "POST", body: cyclic },
     { endpoint: "endpoint", method: "POST", body: { n: NaN } },
   ];
 
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
+  const fake = scriptedHttp([]);
 
-      for (const request of requests) {
-        const effect = Api.raw(request);
-        expect(fake.commands).toHaveLength(0);
-        expect(
-          yield* effect.pipe(
-            Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-            Effect.flip,
-          ),
-        ).toBeInstanceOf(GhDecodeError);
-      }
+  for (const request of requests)
+    expect((await fake.fail(Api.raw(request)))._tag).toBe(
+      "GitHubInvalidOptionsError",
+    );
 
-      expect(fake.commands).toHaveLength(0);
-    }),
-  );
+  expect(fake.requests).toHaveLength(0);
 });
 
-test("pages rejects writes, bodies and GraphQL before spawning", async () => {
+test("pages rejects writes, bodies and GraphQL before sending", async () => {
   const requests: ReadonlyArray<Api.Request> = [
     { endpoint: "endpoint", method: "POST" },
     { endpoint: "endpoint", method: "GET", body: {} },
@@ -405,24 +298,16 @@ test("pages rejects writes, bodies and GraphQL before spawning", async () => {
     { endpoint: "/graphql?query=x", method: "GET" },
   ];
 
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
+  const fake = scriptedHttp([]);
 
-      for (const request of requests) {
-        // @ts-expect-error Also verify JavaScript callers cannot paginate mutations or bodies.
-        const effect = Api.pages(request, Schema.Unknown);
-        expect(
-          yield* effect.pipe(
-            Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-            Effect.flip,
-          ),
-        ).toBeInstanceOf(GhDecodeError);
-      }
+  for (const request of requests) {
+    // @ts-expect-error Also verify JavaScript callers cannot paginate mutations or bodies.
+    const effect = Api.pages(request, Schema.Unknown);
 
-      expect(fake.commands).toHaveLength(0);
-    }),
-  );
+    expect((await fake.fail(effect))._tag).toBe("GitHubInvalidOptionsError");
+  }
+
+  expect(fake.requests).toHaveLength(0);
 });
 
 test.each([
@@ -433,34 +318,35 @@ test.each([
 ] satisfies ReadonlyArray<Api.Method>)(
   "failed %s requests are never retried",
   async (method) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({
-          stderr: textStream("HTTP 503: retry later"),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-        });
+    const fake = scriptedHttp([
+      { status: 503, body: { message: "retry later" } },
+    ]);
 
-        const error = yield* Api.json(
-          { endpoint: "endpoint", method, body: { value: "once" } },
-          Schema.Unknown,
-        ).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          Effect.flip,
-        );
-
-        expect(error._tag).toBe("GhCommandError");
-        expect(fake.commands).toHaveLength(1);
-        expect(fake.releases()).toBe(1);
-      }),
+    const error = await fake.fail(
+      Api.json(
+        { endpoint: "endpoint", method, body: { value: "once" } },
+        Schema.Unknown,
+      ),
     );
+
+    expect(error).toBeInstanceOf(GitHubHttpError);
+    expect(error).toMatchObject({
+      status: 503,
+      message: "retry later",
+    });
+    expect(fake.requests).toHaveLength(1);
   },
 );
 
 test("conditional sends validators and returns the new ones with the decoded body", async () => {
-  const fake = scriptedSpawner([
+  const fake = scriptedHttp([
     {
-      stdout:
-        'HTTP/2.0 200 OK\r\nEtag: W/"two"\r\nLast-Modified: Thu, 05 Nov 2026 12:00:00 GMT\r\nX-Poll-Interval: 60\r\n\r\n{"id":1}',
+      body: { id: 1 },
+      headers: {
+        etag: 'W/"two"',
+        "last-modified": "Thu, 05 Nov 2026 12:00:00 GMT",
+        "x-poll-interval": "60",
+      },
     },
   ]);
 
@@ -472,53 +358,43 @@ test("conditional sends validators and returns the new ones with the decoded bod
     ),
   );
 
-  expect(fake.args()[0]).toEqual([
-    "api",
-    "--method",
-    "GET",
-    '--header=If-None-Match: W/"one"',
-    "--header=If-Modified-Since: Thu, 05 Nov 2026 11:00:00 GMT",
-    "--include",
-    "--",
-    "notifications?all=false",
-  ]);
-  expect(result).toEqual(
-    Api.Conditional.Modified({
-      value: { id: 1 },
-      validators: {
-        etag: 'W/"two"',
-        lastModified: "Thu, 05 Nov 2026 12:00:00 GMT",
-      },
-      headers: {
-        etag: 'W/"two"',
-        "last-modified": "Thu, 05 Nov 2026 12:00:00 GMT",
-        "x-poll-interval": "60",
-      },
-    }),
-  );
+  expect(fake.requests[0]).toMatchObject({
+    method: "GET",
+    path: "notifications?all=false",
+  });
+  expect(fake.requests[0]?.headers).toMatchObject({
+    "if-none-match": 'W/"one"',
+    "if-modified-since": "Thu, 05 Nov 2026 11:00:00 GMT",
+  });
+  expect(result._tag).toBe("Modified");
+
+  if (Predicate.isTagged(result, "Modified")) {
+    expect(result.value).toEqual({ id: 1 });
+    expect(result.validators).toEqual({
+      etag: 'W/"two"',
+      lastModified: "Thu, 05 Nov 2026 12:00:00 GMT",
+    });
+    expect(result.headers).toMatchObject({ "x-poll-interval": "60" });
+  }
 });
 
-test("conditional treats gh's failing exit on a 304 as not modified", async () => {
-  const fake = scriptedSpawner([
-    {
-      stdout: 'HTTP/2.0 304 Not Modified\r\nEtag: W/"one"\r\n\r\n',
-      exitCode: 1,
-    },
-    {
-      stdout: "HTTP/2.0 404 Not Found\r\n\r\n{}",
-      exitCode: 1,
-    },
+test("conditional treats a 304 as not modified and still fails other statuses", async () => {
+  const fake = scriptedHttp([
+    { status: 304, body: "", headers: { etag: 'W/"one"' } },
+    { status: 404, body: { message: "Not Found" } },
   ]);
 
   const request = { endpoint: "repos/o/r" } as const;
 
-  expect(
-    await fake.run(
-      Api.conditional(request, Schema.Unknown, { etag: 'W/"one"' }),
-    ),
-  ).toEqual(Api.Conditional.NotModified({ headers: { etag: 'W/"one"' } }));
+  const unchanged = await fake.run(
+    Api.conditional(request, Schema.Unknown, { etag: 'W/"one"' }),
+  );
+
+  expect(unchanged._tag).toBe("NotModified");
+  expect(unchanged.headers).toMatchObject({ etag: 'W/"one"' });
 
   const error = await fake.fail(Api.conditional(request, Schema.Unknown));
 
-  expect(error._tag).toBe("GhCommandError");
+  expect(error).toBeInstanceOf(GitHubHttpError);
+  expect(error).toMatchObject({ status: 404 });
 });

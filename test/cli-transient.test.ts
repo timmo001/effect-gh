@@ -1,17 +1,18 @@
 import { expect, test } from "bun:test";
-import { Cache, Effect, Layer, Option, Schedule } from "effect";
-import { ChildProcessSpawner } from "effect/process";
+import { Effect, Option, Schedule } from "effect";
 import {
   GhCommandError,
   GhDecodeError,
   GhPlatformError,
   GhTimeoutError,
   type GhError,
-} from "../src/errors.js";
-import { Gh, layer } from "../src/gh.js";
-import * as RateLimit from "../src/rate-limit.js";
-import { httpStatus, isRateLimited, isTransient } from "../src/transient.js";
-import { fakeSpawner, textStream } from "./helpers.js";
+} from "../src/cli/errors.js";
+import { Gh } from "../src/cli/gh.js";
+import {
+  httpStatus,
+  isRateLimited,
+  isTransient,
+} from "../src/cli/transient.js";
 
 const commandError = (stderr: string, stdout = "") =>
   new GhCommandError({
@@ -106,48 +107,6 @@ test("retryTransient retries transient failures up to the limit and stops on per
       }).pipe(Gh.retryTransient(immediate));
 
       expect(recovered).toBe("ok");
-    }),
-  );
-});
-
-const rateLimitBody = JSON.stringify({
-  resources: {
-    core: { limit: 5000, used: 10, remaining: 4990, reset: 1_790_000_000 },
-    graphql: { limit: 5000, used: 0, remaining: 5000, reset: 1_790_000_000 },
-    search: { limit: 30, used: 1, remaining: 29, reset: 1_790_000_000 },
-  },
-});
-
-test("RateLimit.cached reads the selected quota once and does not keep failures", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const ok = yield* fakeSpawner({ stdout: textStream(rateLimitBody) });
-
-      const cache = yield* RateLimit.cached("1 minute").pipe(
-        Effect.provide(layer().pipe(Layer.provide(ok.layer))),
-      );
-
-      expect((yield* Cache.get(cache, "core")).remaining).toBe(4990);
-      expect((yield* Cache.get(cache, "core")).remaining).toBe(4990);
-      expect((yield* Cache.get(cache, "search")).remaining).toBe(29);
-      expect(ok.commands).toHaveLength(2);
-
-      yield* Cache.invalidate(cache, "core");
-      yield* Cache.get(cache, "core");
-      expect(ok.commands).toHaveLength(3);
-
-      const failing = yield* fakeSpawner({
-        stderr: textStream("gh: Server Error (HTTP 500)"),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-      });
-
-      const failingCache = yield* RateLimit.cached("1 minute").pipe(
-        Effect.provide(layer().pipe(Layer.provide(failing.layer))),
-      );
-
-      yield* Cache.get(failingCache, "core").pipe(Effect.flip);
-      yield* Cache.get(failingCache, "core").pipe(Effect.flip);
-      expect(failing.commands).toHaveLength(2);
     }),
   );
 });

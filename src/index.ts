@@ -1,20 +1,28 @@
 export {
-  Gh,
-  GhChunk,
-  GhOutput,
+  GitHub,
   layer,
-  type GhOptions,
+  layerHttpClient,
+  rateLimitHeaders,
+  type GraphQLOptions,
   type Interface,
-} from "./gh.js";
+  type LayerOptions,
+  type RateLimitSnapshot,
+  type RestRequest,
+  type RestResponse,
+  type UploadInput,
+} from "./http.js";
 
 export {
-  GhCommandError,
-  GhDecodeError,
-  GhInvalidOptionsError,
-  GhOutputLimitError,
-  GhPlatformError,
-  GhTimeoutError,
-  type GhError,
+  GitHubDecodeError,
+  GitHubFileError,
+  GitHubGraphQLError,
+  GitHubHttpError,
+  GitHubInvalidOptionsError,
+  GitHubNetworkError,
+  GitHubTimeoutError,
+  GraphQLErrorEntry,
+  type GitHubError,
+  type RateLimitHeaders,
 } from "./errors.js";
 
 export {
@@ -22,8 +30,13 @@ export {
   httpStatus,
   isRateLimited,
   isTransient,
+  rateLimitWait,
   type RetryTransientOptions,
 } from "./transient.js";
+
+export * as Auth from "./auth.js";
+
+export * as Fields from "./fields.js";
 
 export * as Api from "./api.js";
 
@@ -38,12 +51,6 @@ export * as IssueArtifact from "./issue-artifact.js";
 export * as PullRequest from "./pull-request.js";
 
 export * as Workflow from "./workflow.js";
-
-export * as Auth from "./auth.js";
-
-export * as Cli from "./cli.js";
-
-export * as Extension from "./extension.js";
 
 export * as Label from "./label.js";
 
@@ -61,19 +68,9 @@ export * as Comment from "./comment.js";
 
 export * as Attachment from "./attachment.js";
 
-export * as AgentTask from "./agent-task.js";
-
-export * as Alias from "./alias.js";
-
-export * as Attestation from "./attestation.js";
-
 export * as Autolink from "./autolink.js";
 
 export * as Cache from "./cache.js";
-
-export * as Codespace from "./codespace.js";
-
-export * as Config from "./config.js";
 
 export * as DeployKey from "./deploy-key.js";
 
@@ -89,13 +86,7 @@ export * as Ruleset from "./ruleset.js";
 
 export * as Secret from "./secret.js";
 
-export * as Skill from "./skill.js";
-
 export * as SshKey from "./ssh-key.js";
-
-export * as Stack from "./stack.js";
-
-export * as Status from "./status.js";
 
 export * as Template from "./template.js";
 

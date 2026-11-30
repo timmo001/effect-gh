@@ -1,10 +1,7 @@
 import { expect, test } from "bun:test";
-import { Effect, Layer } from "effect";
-import { ChildProcessSpawner } from "effect/process";
-import { GhDecodeError } from "../src/errors.js";
-import { layer } from "../src/gh.js";
+import { GitHubInvalidOptionsError } from "../src/errors.js";
 import * as Issue from "../src/issue.js";
-import { fakeSpawner, scriptedSpawner, textStream } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
 const summary = {
   number: 42,
@@ -14,405 +11,408 @@ const summary = {
   updatedAt: "2026-09-09T12:00:00Z",
 } satisfies Issue.IssueSummary;
 
-test("issue list leaves default open state and limit 30 to gh", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify([summary])),
-      });
+const rest = {
+  id: 9001,
+  node_id: "I_9001",
+  number: 42,
+  title: "An issue",
+  html_url: summary.url,
+  state: "open",
+  updated_at: summary.updatedAt,
+  body: null,
+};
 
-      const operation = Issue.list().pipe(
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-      );
+const summarised = (requests: ReturnType<typeof scriptedHttp>["requests"]) =>
+  requests.map(({ method, host, path, body }) => ({
+    method,
+    host,
+    path,
+    body,
+  }));
 
-      expect(fake.commands).toHaveLength(0);
-      expect(yield* operation).toEqual([summary]);
-      expect(fake.commands).toHaveLength(1);
-      const command = fake.commands[0];
+test("issue view reads the REST issue and maps null bodies to empty", async () => {
+  const fake = scriptedHttp([
+    { body: rest },
+    { body: { ...rest, state: "closed", body: "Hi" } },
+  ]);
 
-      if (command?._tag !== "StandardCommand")
-        throw new Error("Expected a standard command");
-      expect(command.args).toEqual([
-        "issue",
-        "list",
-        "--json",
-        "number,title,url,state,updatedAt",
-      ]);
-    }),
+  expect(await fake.run(Issue.view(42, { repo: "owner/repo" }))).toEqual({
+    ...summary,
+    body: "",
+  });
+  expect(await fake.run(Issue.view(summary.url))).toEqual({
+    ...summary,
+    state: "CLOSED",
+    body: "Hi",
+  });
+  expect(summarised(fake.requests)).toEqual([
+    {
+      method: "GET",
+      host: "api.github.com",
+      path: "repos/owner/repo/issues/42",
+      body: undefined,
+    },
+    {
+      method: "GET",
+      host: "api.github.com",
+      path: "repos/owner/repo/issues/42",
+      body: undefined,
+    },
+  ]);
+});
+
+test("issue view rejects invalid numbers before any request", async () => {
+  const fake = scriptedHttp([]);
+
+  expect(
+    await fake.fail(Issue.view(-1, { repo: "owner/repo" })),
+  ).toBeInstanceOf(GitHubInvalidOptionsError);
+  expect(fake.requests).toHaveLength(0);
+});
+
+test("issue get decodes assignees and milestone and prefixes Bot authors with app/", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        data: {
+          repository: {
+            issue: {
+              author: { login: "renovate", actorType: "Bot" },
+              assignees: { nodes: [{ login: "octocat" }] },
+              milestone: {
+                number: 2,
+                title: "v2",
+                description: "Next",
+                dueOn: "2026-12-01T00:00:00Z",
+              },
+              comments: {
+                nodes: [
+                  {
+                    author: { login: "octocat", actorType: "User" },
+                    body: "Hi",
+                    createdAt: "2026-01-01T00:00:00Z",
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    },
+  ]);
+
+  expect(
+    await fake.run(
+      Issue.get(7, {
+        repo: "owner/repo",
+        fields: ["author", "assignees", "milestone", "comments"],
+      }),
+    ),
+  ).toEqual({
+    author: { login: "app/renovate" },
+    assignees: [{ login: "octocat" }],
+    milestone: {
+      number: 2,
+      title: "v2",
+      description: "Next",
+      dueOn: "2026-12-01T00:00:00Z",
+    },
+    comments: [
+      {
+        author: { login: "octocat" },
+        body: "Hi",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+  expect(JSON.stringify(fake.requests[0]?.body)).toContain(
+    "assignees(first:100){nodes{login}} milestone{number title description dueOn}",
   );
 });
 
-test.each(["open", "closed", "all"] as const)(
-  "issue list passes optional filters and execution overrides: %s",
-  async (state) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({ stdout: textStream("[]") });
-        expect(
-          yield* Issue.list(
-            {
-              repo: "enterprise.example/owner/repo",
-              state,
-              limit: 75,
-              labels: ["help wanted", "--label-value"],
-              assignee: "@me",
-              search: "-label:bug sort:updated-desc $(literal)",
+test("issue list queries repository issues through GraphQL", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        data: {
+          repository: {
+            issues: {
+              nodes: [summary],
+              pageInfo: { hasNextPage: false, endCursor: null },
             },
-            {
-              executable: "custom-gh",
-              cwd: "/workspace",
-              env: { CUSTOM: "value" },
-            },
-          ).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-        ).toEqual([]);
-        const command = fake.commands[0];
+          },
+        },
+      },
+    },
+  ]);
 
-        if (command?._tag !== "StandardCommand")
-          throw new Error("Expected a standard command");
-        expect(command.command).toBe("custom-gh");
-        expect(command.args).toEqual([
-          "issue",
-          "list",
-          "--json",
-          "number,title,url,state,updatedAt",
-          "--repo",
-          "enterprise.example/owner/repo",
-          "--state",
-          state,
-          "--limit",
-          "75",
-          "--label",
-          "help wanted",
-          "--label",
-          "--label-value",
-          "--assignee",
-          "@me",
-          "--search",
-          "-label:bug sort:updated-desc $(literal)",
-        ]);
-        expect(command.options).toMatchObject({
-          cwd: "/workspace",
-          shell: false,
-          env: { CUSTOM: "value" },
-        });
-      }),
-    );
-  },
-);
+  expect(
+    await fake.run(Issue.list({ repo: "owner/repo", labels: ["bug"] })),
+  ).toEqual([summary]);
 
-test.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
-  "issue list rejects invalid limit before spawning: %s",
-  async (limit) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner();
-        expect(
-          yield* Issue.list({ limit }).pipe(
-            Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-            Effect.flip,
-          ),
-        ).toBeInstanceOf(Issue.InvalidInput);
-        expect(fake.commands).toHaveLength(0);
-      }),
-    );
-  },
-);
-
-test.each([42, summary.url, "--web", "a b"])(
-  "issue view protects the positional selector: %s",
-  async (selector) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const issue = { ...summary, body: "" };
-
-        const fake = yield* fakeSpawner({
-          stdout: textStream(JSON.stringify(issue)),
-        });
-
-        expect(
-          yield* Issue.view(
-            selector,
-            { repo: "enterprise.example/owner/repo" },
-            {
-              executable: "custom-gh",
-              cwd: "/workspace",
-            },
-          ).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-        ).toEqual(issue);
-        const command = fake.commands[0];
-
-        if (command?._tag !== "StandardCommand")
-          throw new Error("Expected a standard command");
-        expect(command.command).toBe("custom-gh");
-        expect(command.args).toEqual([
-          "issue",
-          "view",
-          "--json",
-          "number,title,url,state,updatedAt,body",
-          "--repo",
-          "enterprise.example/owner/repo",
-          "--",
-          String(selector),
-        ]);
-        expect(command.options).toMatchObject({
-          cwd: "/workspace",
-          shell: false,
-        });
-      }),
-    );
-  },
-);
-
-test("issue view defaults to the current repository", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const issue: Issue.Issue = {
-        ...summary,
-        state: "CLOSED",
-        body: "Body\nwith text",
-      };
-
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(issue)),
-      });
-
-      expect(
-        yield* Issue.view(42).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        ),
-      ).toEqual(issue);
-      const command = fake.commands[0];
-
-      if (command?._tag !== "StandardCommand")
-        throw new Error("Expected a standard command");
-      expect(command.args).toEqual([
-        "issue",
-        "view",
-        "--json",
-        "number,title,url,state,updatedAt,body",
-        "--",
-        "42",
-      ]);
-    }),
-  );
+  const [request] = fake.requests;
+  expect(request?.path).toBe("graphql");
+  expect(request?.body).toMatchObject({
+    variables: {
+      owner: "owner",
+      name: "repo",
+      first: 30,
+      states: ["OPEN"],
+      labels: ["bug"],
+      assignee: null,
+    },
+  });
 });
 
-test.each(["list", "view"] as const)(
-  "issue %s rejects invalid output and propagates nonzero exits",
-  async (operation) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        for (const invalid of [
-          "not JSON",
-          JSON.stringify(
-            operation === "list"
-              ? [{ ...summary, state: "unknown" }]
-              : { ...summary, body: null },
-          ),
-        ]) {
-          const fake = yield* fakeSpawner({ stdout: textStream(invalid) });
-          expect(
-            yield* (
-              operation === "list"
-                ? Effect.asVoid(Issue.list())
-                : Effect.asVoid(Issue.view(42))
-            ).pipe(
-              Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-              Effect.flip,
-            ),
-          ).toBeInstanceOf(GhDecodeError);
-        }
+test("issue list uses search when a search or type is given", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        data: {
+          search: {
+            nodes: [summary],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      },
+    },
+  ]);
 
-        const fake = yield* fakeSpawner({
-          stderr: textStream("not found"),
-          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-        });
-
-        const error = yield* (
-          operation === "list"
-            ? Effect.asVoid(Issue.list())
-            : Effect.asVoid(Issue.view(42))
-        ).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          Effect.flip,
-        );
-
-        expect(error._tag).toBe("GhCommandError");
-        expect(error).toMatchObject({
-          exitCode: 1,
-          stderr: "not found",
-        });
-      }),
-    );
-  },
-);
-
-test("issue view rejects a negative numeric selector before spawning", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
-      expect(
-        yield* Issue.view(-1).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-          Effect.flip,
-        ),
-      ).toBeInstanceOf(Issue.InvalidInput);
-      expect(fake.commands).toHaveLength(0);
+  await fake.run(
+    Issue.list({
+      repo: "owner/repo",
+      state: "all",
+      search: "crash",
+      type: "Bug",
     }),
   );
+
+  expect(fake.requests[0]?.body).toMatchObject({
+    variables: {
+      q: 'repo:owner/repo is:issue sort:created-desc type:"Bug" crash',
+      first: 30,
+    },
+  });
 });
 
-test("close and reopen pass comments, reasons and duplicates before the issue", async () => {
-  const gh = scriptedSpawner([]);
+test("issue list rejects invalid limits before any request", async () => {
+  const fake = scriptedHttp([]);
 
-  await gh.run(Issue.close(1, { repo: "owner/repo" }));
-  await gh.run(
-    Issue.close("--web", {
+  for (const limit of [0, -1, 1.5, NaN])
+    expect(
+      await fake.fail(Issue.list({ repo: "owner/repo", limit })),
+    ).toBeInstanceOf(GitHubInvalidOptionsError);
+
+  expect(fake.requests).toHaveLength(0);
+});
+
+test("close and reopen comment, then patch state with reason and duplicate id", async () => {
+  const fake = scriptedHttp([{}, { body: { ...rest, id: 7 } }, {}, {}, {}, {}]);
+
+  await fake.run(Issue.close(1, { repo: "owner/repo" }));
+  await fake.run(
+    Issue.close(1, {
       repo: "owner/repo",
       comment: "Done",
       reason: "duplicate",
       duplicateOf: 2,
     }),
   );
-  await gh.run(Issue.reopen(1, { repo: "owner/repo", comment: "Again" }));
-  expect(gh.args()).toEqual([
-    ["issue", "close", "--repo", "owner/repo", "--", "1"],
-    [
-      "issue",
-      "close",
-      "--repo",
-      "owner/repo",
-      "--comment",
-      "Done",
-      "--reason",
-      "duplicate",
-      "--duplicate-of",
-      "2",
-      "--",
-      "--web",
-    ],
-    [
-      "issue",
-      "reopen",
-      "--repo",
-      "owner/repo",
-      "--comment",
-      "Again",
-      "--",
-      "1",
-    ],
+  await fake.run(Issue.reopen(1, { repo: "owner/repo", comment: "Again" }));
+
+  expect(
+    fake.requests.map(({ method, path, body }) => ({ method, path, body })),
+  ).toEqual([
+    {
+      method: "PATCH",
+      path: "repos/owner/repo/issues/1",
+      body: { state: "closed" },
+    },
+    { method: "GET", path: "repos/owner/repo/issues/2", body: undefined },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/1/comments",
+      body: { body: "Done" },
+    },
+    {
+      method: "PATCH",
+      path: "repos/owner/repo/issues/1",
+      body: {
+        state: "closed",
+        state_reason: "duplicate",
+        duplicate_issue_id: 7,
+      },
+    },
+    {
+      method: "POST",
+      path: "repos/owner/repo/issues/1/comments",
+      body: { body: "Again" },
+    },
+    {
+      method: "PATCH",
+      path: "repos/owner/repo/issues/1",
+      body: { state: "open" },
+    },
   ]);
 });
 
-test("remove, lock, unlock, pin, unpin and transfer pass exact argv", async () => {
-  const gh = scriptedSpawner([
-    { stdout: "" },
-    { stdout: "" },
-    { stdout: "" },
-    { stdout: "" },
-    { stdout: "" },
-    { stdout: "https://github.com/owner/other/issues/3\n" },
+test("lock and unlock use the lock endpoint", async () => {
+  const fake = scriptedHttp([{}, {}]);
+
+  await fake.run(Issue.lock(2, { repo: "owner/repo", reason: "too_heated" }));
+  await fake.run(Issue.unlock(2, { repo: "owner/repo" }));
+
+  expect(
+    fake.requests.map(({ method, path, body }) => ({ method, path, body })),
+  ).toEqual([
+    {
+      method: "PUT",
+      path: "repos/owner/repo/issues/2/lock",
+      body: { lock_reason: "too heated" },
+    },
+    {
+      method: "DELETE",
+      path: "repos/owner/repo/issues/2/lock",
+      body: undefined,
+    },
+  ]);
+});
+
+test("remove, pin and transfer resolve the node id and use GraphQL mutations", async () => {
+  const fake = scriptedHttp([
+    { body: rest },
+    {},
+    { body: rest },
+    {},
+    { body: { node_id: "R_other" } },
+    { body: rest },
+    {
+      body: {
+        data: {
+          transferIssue: {
+            issue: { url: "https://github.com/owner/other/issues/3" },
+          },
+        },
+      },
+    },
   ]);
 
   const input = { repo: "owner/repo" };
 
-  await gh.run(Issue.remove(1, input));
-  await gh.run(Issue.lock(2, { ...input, reason: "too_heated" }));
-  await gh.run(Issue.unlock(2, input));
-  await gh.run(Issue.pin("--web", input));
-  await gh.run(Issue.unpin(4, input));
+  await fake.run(Issue.remove(1, input));
+  await fake.run(Issue.pin(4, input));
 
   expect(
-    await gh.run(Issue.transfer(5, { ...input, destination: "owner/other" })),
+    await fake.run(Issue.transfer(5, { ...input, destination: "owner/other" })),
   ).toEqual({ url: "https://github.com/owner/other/issues/3" });
-  expect(gh.args()).toEqual([
-    ["issue", "delete", "--repo", "owner/repo", "--yes", "--", "1"],
-    [
-      "issue",
-      "lock",
-      "--repo",
-      "owner/repo",
-      "--reason",
-      "too_heated",
-      "--",
-      "2",
-    ],
-    ["issue", "unlock", "--repo", "owner/repo", "--", "2"],
-    ["issue", "pin", "--repo", "owner/repo", "--", "--web"],
-    ["issue", "unpin", "--repo", "owner/repo", "--", "4"],
-    ["issue", "transfer", "--repo", "owner/repo", "--", "5", "owner/other"],
+
+  const graphql = fake.requests.filter((request) => request.path === "graphql");
+
+  expect(graphql.map((request) => request.body)).toMatchObject([
+    {
+      query: expect.stringContaining("deleteIssue"),
+      variables: { id: "I_9001" },
+    },
+    {
+      query: expect.stringContaining("pinIssue"),
+      variables: { id: "I_9001" },
+    },
+    {
+      query: expect.stringContaining("transferIssue"),
+      variables: { id: "I_9001", repo: "R_other" },
+    },
   ]);
 });
 
-test("develop lists linked branches and creates one", async () => {
-  const gh = scriptedSpawner([
+test("linkedBranches builds branch URLs and skips missing refs", async () => {
+  const fake = scriptedHttp([
     {
-      stdout:
-        "fix-1\thttps://github.com/owner/repo/tree/fix-1\nfix-2\thttps://github.com/owner/repo/tree/fix-2\n",
+      body: {
+        data: {
+          repository: {
+            issue: {
+              linkedBranches: {
+                nodes: [
+                  {
+                    ref: {
+                      name: "fix-1",
+                      repository: { url: "https://github.com/owner/repo" },
+                    },
+                  },
+                  { ref: null },
+                  null,
+                ],
+              },
+            },
+          },
+        },
+      },
     },
-    { stdout: "github.com/owner/repo/tree/42-new\n" },
   ]);
 
   expect(
-    await gh.run(Issue.linkedBranches(42, { repo: "owner/repo" })),
+    await fake.run(Issue.linkedBranches(42, { repo: "owner/repo" })),
   ).toEqual([
     { name: "fix-1", url: "https://github.com/owner/repo/tree/fix-1" },
-    { name: "fix-2", url: "https://github.com/owner/repo/tree/fix-2" },
   ]);
-  expect(
-    await gh.run(
-      Issue.develop(42, {
-        repo: "owner/repo",
-        base: "main",
-        name: "42-new",
-        checkout: true,
-      }),
-    ),
-  ).toEqual({ url: "github.com/owner/repo/tree/42-new" });
-  expect(gh.args()).toEqual([
-    ["issue", "develop", "--list", "--repo", "owner/repo", "--", "42"],
-    [
-      "issue",
-      "develop",
-      "--repo",
-      "owner/repo",
-      "--base",
-      "main",
-      "--name",
-      "42-new",
-      "--checkout",
-      "--",
-      "42",
-    ],
+  expect(fake.requests[0]?.body).toMatchObject({
+    variables: { owner: "owner", name: "repo", number: 42 },
+  });
+});
+
+test("develop creates a linked branch from the default branch", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        data: {
+          repository: { issue: { id: "I_1", title: "Fix the Thing!" } },
+          branch: {
+            id: "R_1",
+            url: "https://github.com/owner/repo",
+            defaultBranchRef: { target: { oid: "abc123" } },
+          },
+        },
+      },
+    },
+    {},
   ]);
+
+  expect(await fake.run(Issue.develop(42, { repo: "owner/repo" }))).toEqual({
+    url: "https://github.com/owner/repo/tree/42-fix-the-thing",
+  });
+  expect(fake.requests[1]?.body).toMatchObject({
+    variables: {
+      issue: "I_1",
+      oid: "abc123",
+      name: "42-fix-the-thing",
+      repo: "R_1",
+    },
+  });
 });
 
 test("status selects its fields and decodes the three groups", async () => {
   const item = { ...summary, labels: [{ name: "bug" }] };
 
-  const gh = scriptedSpawner([
+  const fake = scriptedHttp([
     {
-      stdout: JSON.stringify({
-        createdBy: [item],
-        assigned: [],
-        mentioned: [item],
-      }),
+      body: {
+        data: {
+          createdBy: {
+            nodes: [{ ...summary, labels: { nodes: [{ name: "bug" }] } }],
+          },
+          assigned: { nodes: [] },
+          mentioned: {
+            nodes: [{ ...summary, labels: { nodes: [{ name: "bug" }] } }],
+          },
+        },
+      },
     },
   ]);
 
-  expect(await gh.run(Issue.status({ repo: "owner/repo" }))).toEqual({
+  expect(await fake.run(Issue.status({ repo: "owner/repo" }))).toEqual({
     createdBy: [item],
     assigned: [],
     mentioned: [item],
   });
-  expect(gh.args()).toEqual([
-    [
-      "issue",
-      "status",
-      "--json",
-      "number,title,url,state,updatedAt,labels",
-      "--repo",
-      "owner/repo",
-    ],
-  ]);
+  expect(fake.requests[0]?.path).toBe("graphql");
 });

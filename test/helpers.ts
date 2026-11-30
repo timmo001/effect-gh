@@ -1,6 +1,128 @@
-import { Deferred, Effect, Layer, Predicate, Sink, Stream } from "effect";
+import { NodeServices } from "@effect/platform-node";
+import {
+  Deferred,
+  Effect,
+  Layer,
+  Predicate,
+  Redacted,
+  Sink,
+  Stream,
+} from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { layer, type Gh } from "../src/gh.js";
+import { layer, type Gh } from "../src/cli/gh.js";
+import { GitHub, layerHttpClient, type LayerOptions } from "../src/http.js";
+
+/** A request as the stub client saw it. */
+export interface RecordedRequest {
+  readonly method: string;
+  readonly host: string;
+  /** The path and query without the leading slash, such as `repos/owner/repo/issues?per_page=100`. */
+  readonly path: string;
+  /** Header names are lower-cased. */
+  readonly headers: Readonly<Record<string, string>>;
+  /**
+   * The parsed JSON body, the raw text for other bodies, or undefined when
+   * there is none. Typed loosely so tests can read `body.variables`.
+   */
+  // oxlint-disable-next-line typescript/no-explicit-any
+  readonly body: any;
+  /** The raw bytes of a binary body, such as an upload. */
+  readonly bytes: Uint8Array | undefined;
+}
+
+/** One scripted response. A string `body` is sent as is and anything else as JSON. */
+export interface ScriptedResponse {
+  readonly status?: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+}
+
+type Script =
+  ScriptedResponse | ((request: RecordedRequest) => ScriptedResponse);
+
+const recordRequest = (
+  request: Parameters<Parameters<typeof HttpClient.make>[0]>[0],
+  url: URL,
+): RecordedRequest => {
+  const body = request.body;
+  const raw = Predicate.isTagged(body, "Uint8Array") ? body : undefined;
+
+  const text =
+    raw === undefined ? undefined : new TextDecoder().decode(raw.body);
+
+  const json = raw !== undefined && /json/.test(raw.contentType);
+
+  return {
+    method: request.method,
+    host: url.host,
+    path: `${url.pathname.replace(/^\//, "")}${url.search}`,
+    headers: Object.fromEntries(
+      Object.entries(request.headers).map(([name, value]) => [
+        name.toLowerCase(),
+        String(value),
+      ]),
+    ),
+    body: json && text !== undefined ? JSON.parse(text) : text,
+    bytes: raw?.body,
+  };
+};
+
+/**
+ * A GitHub layer whose HTTP client answers each request with the next
+ * scripted response, recording what it was asked. Past the end of the script
+ * it answers `{}` with 200.
+ */
+export const scriptedHttp = (
+  script: ReadonlyArray<Script>,
+  settings: Partial<Omit<LayerOptions, "token">> = {},
+) => {
+  const requests: Array<RecordedRequest> = [];
+
+  const client = HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      const recorded = recordRequest(request, url);
+      const index = requests.push(recorded) - 1;
+      const entry = script[index];
+      const response = Predicate.isFunction(entry) ? entry(recorded) : entry;
+      const body = response?.body;
+
+      return HttpClientResponse.fromWeb(
+        request,
+        new Response(
+          body === undefined
+            ? "{}"
+            : Predicate.isString(body)
+              ? body
+              : JSON.stringify(body),
+          {
+            status: response?.status ?? 200,
+            headers: { ...response?.headers },
+          },
+        ),
+      );
+    }),
+  );
+
+  const layerOf = layerHttpClient({
+    token: Redacted.make("test-token"),
+    ...settings,
+  }).pipe(
+    Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+    Layer.provide(NodeServices.layer),
+  );
+
+  return {
+    requests,
+    /** Run an operation against the script. */
+    run: <A, E>(effect: Effect.Effect<A, E, GitHub>) =>
+      Effect.runPromise(effect.pipe(Effect.provide(layerOf))),
+    /** Run an operation expected to fail and return its error. */
+    fail: <A, E>(effect: Effect.Effect<A, E, GitHub>) =>
+      Effect.runPromise(effect.pipe(Effect.provide(layerOf), Effect.flip)),
+    layer: layerOf,
+  };
+};
 
 export const fakeSpawner = Effect.fn("test.fakeSpawner")(function* (
   overrides: Partial<ChildProcessSpawner.ChildProcessHandle> = {},

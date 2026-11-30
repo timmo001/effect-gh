@@ -1,7 +1,8 @@
 import { Effect, Schema } from "effect";
 import * as Api from "./api.js";
+import * as Attachment from "./attachment.js";
+import { GitHubInvalidOptionsError } from "./errors.js";
 import * as Graphql from "./graphql.js";
-import type { GhOptions } from "./gh.js";
 import {
   Author,
   collectPages,
@@ -9,8 +10,9 @@ import {
   decodeOptions,
   onHost,
   positiveInteger,
+  repoPages,
+  repoRequest,
   repository,
-  restRequest,
   splitRepository,
 } from "./internal.js";
 
@@ -73,39 +75,36 @@ export interface ThreadsOptions extends Schema.Schema.Type<
   typeof threadsOptions
 > {}
 
-const reviewsDocument = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviews(first: 100, after: $after) {
-        nodes { id databaseId author { login } state body submittedAt url }
-        pageInfo { hasNextPage endCursor }
-      }
-    }
-  }
-}`;
-
-const reviewsPage = Schema.Struct({
-  repository: Schema.Struct({
-    pullRequest: Schema.Struct({ reviews: connection(Review) }),
-  }),
+const RestReview = Schema.Struct({
+  id: Schema.Int,
+  node_id: Schema.String,
+  user: Author,
+  state: Schema.String,
+  body: Schema.NullOr(Schema.String),
+  submitted_at: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  html_url: Schema.String,
 });
 
 /** Every review on a pull request, with bodies, oldest first. */
 export const list = Effect.fn("Review.list")(function* (
   input: PullRequestOptions,
-  options?: Omit<GhOptions, "stdin">,
 ) {
   const query = yield* decodeOptions(pullRequestOptions, input);
-  const { owner, name, hostname } = splitRepository(query.repo);
 
-  return yield* collectPages((after) =>
-    Graphql.query(
-      reviewsDocument,
-      { owner, name, number: query.number, after },
-      reviewsPage,
-      onHost(options, hostname),
-    ).pipe(Effect.map((data) => data.repository.pullRequest.reviews)),
+  const pages = yield* Api.pages(
+    repoPages(query.repo, `pulls/${query.number}/reviews`),
+    Schema.Array(RestReview),
   );
+
+  return pages.flat().map((review): Review => ({
+    id: review.node_id,
+    databaseId: review.id,
+    author: review.user,
+    state: review.state,
+    body: review.body ?? "",
+    submittedAt: review.submitted_at ?? null,
+    url: review.html_url,
+  }));
 });
 
 const threadsDocument = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
@@ -140,7 +139,6 @@ const threadsPage = Schema.Struct({
 /** Every review thread on a pull request, or only the unresolved ones. */
 export const threads = Effect.fn("Review.threads")(function* (
   input: ThreadsOptions,
-  options?: Omit<GhOptions, "stdin">,
 ) {
   const query = yield* decodeOptions(threadsOptions, input);
   const { owner, name, hostname } = splitRepository(query.repo);
@@ -150,7 +148,7 @@ export const threads = Effect.fn("Review.threads")(function* (
       threadsDocument,
       { owner, name, number: query.number, after },
       threadsPage,
-      onHost(options, hostname),
+      onHost(hostname),
     ).pipe(Effect.map((data) => data.repository.pullRequest.reviewThreads)),
   );
 
@@ -161,7 +159,7 @@ export const threads = Effect.fn("Review.threads")(function* (
 
 const threadOptions = Schema.Struct({
   threadId: Schema.NonEmptyString,
-  /** GitHub Enterprise Server host; defaults to gh's. */
+  /** GitHub Enterprise Server host; defaults to github.com. */
   hostname: Schema.optionalKey(Schema.NonEmptyString),
 });
 
@@ -172,6 +170,10 @@ export interface ThreadOptions extends Schema.Schema.Type<
 const replyOptions = Schema.Struct({
   ...threadOptions.fields,
   body: Schema.NonEmptyString,
+  /** The pull request's repository; needed to upload `attachments`. */
+  repo: Schema.optionalKey(repository),
+  /** Files to upload, as `<file>` or `<file>#<alt text>`; see `Attachment.attach`. */
+  attachments: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
 });
 
 export interface ReplyOptions extends Schema.Schema.Type<typeof replyOptions> {}
@@ -189,17 +191,30 @@ const replyResponse = Schema.Struct({
 });
 
 /** Reply to a review thread and return the new comment's node ID and URL. */
-export const reply = Effect.fn("Review.reply")(function* (
-  input: ReplyOptions,
-  options?: Omit<GhOptions, "stdin">,
-) {
+export const reply = Effect.fn("Review.reply")(function* (input: ReplyOptions) {
   const query = yield* decodeOptions(replyOptions, input);
+
+  if (
+    query.attachments !== undefined &&
+    query.attachments.length > 0 &&
+    query.repo === undefined
+  )
+    return yield* new GitHubInvalidOptionsError({
+      cause: new Error("Uploading attachments needs the pull request's repo"),
+    });
+
+  const body =
+    query.repo === undefined
+      ? query.body
+      : yield* Attachment.attachOne(query.body, query.attachments, {
+          repo: query.repo,
+        });
 
   const data = yield* Graphql.query(
     replyDocument,
-    { threadId: query.threadId, body: query.body },
+    { threadId: query.threadId, body },
     replyResponse,
-    onHost(options, query.hostname),
+    onHost(query.hostname),
   );
 
   return data.addPullRequestReviewThreadReply.comment;
@@ -212,7 +227,6 @@ const ResolvedThread = Schema.Struct({
 /** Resolve a review thread. */
 export const resolve = Effect.fn("Review.resolve")(function* (
   input: ThreadOptions,
-  options?: Omit<GhOptions, "stdin">,
 ) {
   const query = yield* decodeOptions(threadOptions, input);
 
@@ -222,7 +236,7 @@ export const resolve = Effect.fn("Review.resolve")(function* (
 }`,
     { threadId: query.threadId },
     Schema.Struct({ resolveReviewThread: ResolvedThread }),
-    onHost(options, query.hostname),
+    onHost(query.hostname),
   );
 
   return data.resolveReviewThread.thread;
@@ -231,7 +245,6 @@ export const resolve = Effect.fn("Review.resolve")(function* (
 /** Unresolve a review thread. */
 export const unresolve = Effect.fn("Review.unresolve")(function* (
   input: ThreadOptions,
-  options?: Omit<GhOptions, "stdin">,
 ) {
   const query = yield* decodeOptions(threadOptions, input);
 
@@ -241,7 +254,7 @@ export const unresolve = Effect.fn("Review.unresolve")(function* (
 }`,
     { threadId: query.threadId },
     Schema.Struct({ unresolveReviewThread: ResolvedThread }),
-    onHost(options, query.hostname),
+    onHost(query.hostname),
   );
 
   return data.unresolveReviewThread.thread;
@@ -274,6 +287,8 @@ const submitOptions = Schema.Struct({
   comments: Schema.optionalKey(Schema.Array(InlineComment)),
   /** Review this commit instead of the head. */
   commitId: Schema.optionalKey(Schema.NonEmptyString),
+  /** Files to upload, as `<file>` or `<file>#<alt text>`; see `Attachment.attach`. */
+  attachments: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
 });
 
 export interface SubmitOptions extends Schema.Schema.Type<
@@ -306,47 +321,47 @@ interface ReviewBody {
 /** Submit a review, with optional inline comments on lines of the diff. Never retries. */
 export const submit = Effect.fn("Review.submit")(function* (
   input: SubmitOptions,
-  options?: Omit<GhOptions, "stdin">,
 ) {
   const query = yield* decodeOptions(submitOptions, input);
-  const { owner, name, hostname } = splitRepository(query.repo);
+  const inline = query.comments ?? [];
+
+  const [text = "", ...inlineBodies] = yield* Attachment.attach(
+    [query.body ?? "", ...inline.map((comment) => comment.body)],
+    query.attachments,
+    { repo: query.repo },
+  );
 
   const body: ReviewBody = {
     event: query.event,
-    comments: (query.comments ?? []).map((comment) => {
+    comments: inline.map((comment, index) => {
       const side = comment.side ?? "RIGHT";
 
-      const inline = {
+      const fields = {
         path: comment.path,
-        body: comment.body,
+        body: inlineBodies[index] ?? comment.body,
         line: comment.line,
         side,
       };
 
       return comment.startLine === undefined
-        ? inline
+        ? fields
         : {
-            ...inline,
+            ...fields,
             start_line: comment.startLine,
             start_side: comment.startSide ?? side,
           };
     }),
   };
 
-  if (query.body !== undefined) body.body = query.body;
+  if (text !== "") body.body = text;
 
   if (query.commitId !== undefined) body.commit_id = query.commitId;
 
   const response = yield* Api.json(
-    restRequest(
-      {
-        endpoint: `repos/${owner}/${name}/pulls/${query.number}/reviews`,
-        method: "POST",
-        body: { ...body },
-      },
-      hostname,
-      options,
-    ),
+    repoRequest(query.repo, `pulls/${query.number}/reviews`, {
+      method: "POST",
+      body: { ...body },
+    }),
     submitResponse,
   );
 

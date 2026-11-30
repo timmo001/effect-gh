@@ -1,7 +1,7 @@
 import { Cache, Clock, Duration, Effect, Exit, Option, Schema } from "effect";
 import * as Api from "./api.js";
-import type { GhError } from "./errors.js";
-import type { Gh, GhOptions } from "./gh.js";
+import type { GitHubError } from "./errors.js";
+import { GitHub } from "./http.js";
 
 export const Resource = Schema.Struct({
   limit: Schema.Int,
@@ -23,13 +23,22 @@ const response = Schema.Struct({
   }),
 });
 
-/** Reads one REST, GraphQL or search quota from `gh api rate_limit`, which does not count against the quota. */
+/**
+ * Reads one REST, GraphQL or search quota. It is the quota GitHub reported in
+ * the `x-ratelimit-*` headers of the last response for that resource, and
+ * falls back to `GET /rate_limit`, which does not count against the quota, when
+ * no response has reported it yet.
+ */
 export const get = Effect.fn("RateLimit.get")(function* (
   resource: ResourceName = "core",
-  options?: Omit<GhOptions, "stdin">,
-): Effect.fn.Return<Resource, GhError, Gh> {
+): Effect.fn.Return<Resource, GitHubError, GitHub> {
+  const github = yield* GitHub;
+  const known = yield* github.rateLimit(resource);
+
+  if (Option.isSome(known)) return known.value;
+
   const { resources } = yield* Api.json(
-    { endpoint: "rate_limit", method: "GET", ...(options && { options }) },
+    { endpoint: "rate_limit", method: "GET" },
     response,
   );
 
@@ -61,7 +70,7 @@ export interface GuardOptions {
  * A failed quota read lets the request go ahead.
  */
 export const guard = Effect.fn("RateLimit.guard")(function* (
-  cache: Cache.Cache<ResourceName, Resource, GhError>,
+  cache: Cache.Cache<ResourceName, Resource, GitHubError>,
   options: GuardOptions = {},
 ) {
   const resource = options.resource ?? "core";
@@ -93,9 +102,12 @@ export const guard = Effect.fn("RateLimit.guard")(function* (
  */
 export const cached = (
   timeToLive: Duration.Input,
-  options?: Omit<GhOptions, "stdin">,
-): Effect.Effect<Cache.Cache<ResourceName, Resource, GhError>, never, Gh> =>
-  Cache.makeWith((resource: ResourceName) => get(resource, options), {
+): Effect.Effect<
+  Cache.Cache<ResourceName, Resource, GitHubError>,
+  never,
+  GitHub
+> =>
+  Cache.makeWith((resource: ResourceName) => get(resource), {
     capacity: 3,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? timeToLive : Duration.zero),
   });

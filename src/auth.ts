@@ -1,61 +1,64 @@
-import { Effect, Option, Stream } from "effect";
-import * as Api from "./api.js";
-import { Gh, type GhOptions } from "./gh.js";
+import {
+  Config,
+  Effect,
+  type FileSystem,
+  Layer,
+  Option,
+  Redacted,
+} from "effect";
+import type { ChildProcessSpawner } from "effect/process";
+import { Gh, layer as ghLayer, type GhOptions } from "./cli/gh.js";
+import type { GhError } from "./cli/errors.js";
+import { GitHub, layer as githubLayer, type LayerOptions } from "./http.js";
 
-const hostArgs = (hostname: string | undefined) =>
-  hostname === undefined ? [] : ["--hostname", hostname];
+export type Settings = Omit<LayerOptions, "token">;
 
-/** Whether gh has a usable login, for one host or for every configured host. */
-export const status = Effect.fn("Auth.status")(function* (
-  hostname?: string,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
+/** The REST API root for a host: `https://api.github.com`, or Enterprise Server's `/api/v3`. */
+export const baseUrl = (hostname: string | undefined) =>
+  hostname === undefined || hostname === "github.com"
+    ? undefined
+    : `https://${hostname}/api/v3`;
 
-  return yield* gh
-    .execute(["auth", "status", ...hostArgs(hostname)], options)
-    .pipe(
-      Effect.as(true),
-      Effect.catchTag("GhCommandError", () => Effect.succeed(false)),
+/** Where the token comes from. A token is always a `Redacted` so it can't reach logs or errors. */
+export const Token = {
+  /** `GH_TOKEN`, then `GITHUB_TOKEN`, from the environment. */
+  fromEnv: Config.Redacted("GH_TOKEN").pipe(
+    Config.orElse(() => Config.Redacted("GITHUB_TOKEN")),
+  ),
+
+  /**
+   * The token of the account gh is signed in to, from `gh auth token`, read
+   * once. Needs the gh CLI.
+   */
+  fromGhCli: Effect.fn("Token.fromGhCli")(function* (
+    input: { readonly hostname?: string } = {},
+    options?: GhOptions,
+  ): Effect.fn.Return<Redacted.Redacted, GhError, Gh> {
+    const gh = yield* Gh;
+
+    const output = yield* gh.execute(
+      [
+        "auth",
+        "token",
+        ...(input.hostname === undefined ? [] : ["--hostname", input.hostname]),
+      ],
+      options,
     );
-});
+
+    return Redacted.make(output.stdout.trim());
+  }),
+};
 
 /**
- * Whether gh can print a token. The output is drained and never kept, so the
- * token cannot reach logs, reports or errors.
+ * Classic OAuth scopes of the layer's token, read from the `x-oauth-scopes`
+ * header. None for fine-grained and installation tokens, which do not report
+ * classic scopes.
  */
-export const hasToken = Effect.fn("Auth.hasToken")(function* (
-  hostname?: string,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
+export const scopes = Effect.fn("Auth.scopes")(function* () {
+  const github = yield* GitHub;
+  const response = yield* github.send({ method: "HEAD", endpoint: "user" });
 
-  return yield* gh
-    .stream(["auth", "token", ...hostArgs(hostname)], options)
-    .pipe(
-      Stream.runDrain,
-      Effect.as(true),
-      Effect.catchTag("GhCommandError", () => Effect.succeed(false)),
-    );
-});
-
-/**
- * Classic OAuth scopes of the active token, read from the `x-oauth-scopes`
- * header without reading the token. None for fine-grained and installation
- * tokens, which do not report classic scopes.
- */
-export const scopes = Effect.fn("Auth.scopes")(function* (
-  hostname = "github.com",
-  options?: Omit<GhOptions, "stdin">,
-) {
-  const headers = yield* Api.headers({
-    endpoint: "user",
-    method: "HEAD",
-    hostname,
-    ...(options && { options }),
-  });
-
-  return Option.fromNullishOr(headers["x-oauth-scopes"]).pipe(
+  return Option.fromNullishOr(response.headers["x-oauth-scopes"]).pipe(
     Option.map((value) =>
       value
         .split(",")
@@ -65,115 +68,41 @@ export const scopes = Effect.fn("Auth.scopes")(function* (
   );
 });
 
-/** Input for {@link login}. */
-export interface LoginInput {
-  /** Personal access token, sent to gh on stdin and never as an argument. */
-  readonly token: string;
-  readonly hostname?: string;
-  /** Protocol for git operations on the host. */
-  readonly gitProtocol?: "ssh" | "https";
-  /** Store the token in plain text instead of the credential store. */
-  readonly insecureStorage?: boolean;
-  /** Skip the SSH key generate and upload step. */
-  readonly skipSshKey?: boolean;
-}
-
-/** Log in to a host with a token read from stdin (`--with-token`). */
-export const login = Effect.fn("Auth.login")(function* (
-  input: LoginInput,
-  options?: Omit<GhOptions, "stdin">,
-) {
-  const gh = yield* Gh;
-  const args = ["auth", "login", "--with-token", ...hostArgs(input.hostname)];
-
-  if (input.gitProtocol !== undefined)
-    args.push("--git-protocol", input.gitProtocol);
-
-  if (input.insecureStorage) args.push("--insecure-storage");
-
-  if (input.skipSshKey) args.push("--skip-ssh-key");
-  yield* gh.execute(args, { ...options, stdin: input.token });
-});
+/** GitHub with the token from `GH_TOKEN` or `GITHUB_TOKEN`. */
+export const layerFromEnv = (
+  settings: Settings = {},
+): Layer.Layer<GitHub, Config.ConfigError, FileSystem.FileSystem> =>
+  Layer.unwrap(
+    Token.fromEnv.pipe(
+      Effect.map((token) => githubLayer({ ...settings, token })),
+    ),
+  );
 
 /**
- * Remove the stored credentials of an account. From gh 2.106.0 this also
- * revokes a GitHub CLI OAuth token, and fails and keeps the credentials when
- * revocation fails; older gh only removes them locally. `noRevoke` (gh 2.106.0
- * or later) removes them locally without revoking.
+ * GitHub with the token of the account gh is signed in to. gh runs once, when
+ * the layer builds; requests then go straight to the API.
  */
-export const logout = Effect.fn("Auth.logout")(function* (
-  input: {
-    readonly hostname?: string;
-    readonly user?: string;
-    readonly noRevoke?: boolean;
-  },
+export const layerFromGhCli = (
+  input: { readonly hostname?: string } & Settings = {},
   options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const args = ["auth", "logout", ...hostArgs(input.hostname)];
+): Layer.Layer<
+  GitHub,
+  GhError,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem
+> => {
+  const { hostname, ...settings } = input;
+  const url = baseUrl(hostname);
 
-  if (input.user !== undefined) args.push("--user", input.user);
-
-  if (input.noRevoke) args.push("--no-revoke");
-  yield* gh.execute(args, options);
-});
-
-/** Input for {@link refresh}. */
-export interface RefreshInput {
-  readonly hostname?: string;
-  /** Scopes to add. */
-  readonly scopes?: ReadonlyArray<string>;
-  /** Scopes to remove. */
-  readonly removeScopes?: ReadonlyArray<string>;
-  /** Reset to the default minimum scopes. */
-  readonly resetScopes?: boolean;
-}
-
-/**
- * Add, remove or reset the scopes of the active account's credentials. gh
- * authenticates in a browser, so this runs on the terminal.
- */
-export const refresh = Effect.fn("Auth.refresh")(function* (
-  input: RefreshInput = {},
-  options?: Omit<GhOptions, "stdin" | "maxOutputBytes">,
-) {
-  const gh = yield* Gh;
-  const args = ["auth", "refresh", ...hostArgs(input.hostname)];
-
-  if (input.scopes !== undefined && input.scopes.length > 0)
-    args.push("--scopes", input.scopes.join(","));
-
-  if (input.removeScopes !== undefined && input.removeScopes.length > 0)
-    args.push("--remove-scopes", input.removeScopes.join(","));
-
-  if (input.resetScopes) args.push("--reset-scopes");
-  yield* gh.interactive(args, options);
-});
-
-/** Configure git to use gh as its credential helper, for one host or every authenticated one. */
-export const setupGit = Effect.fn("Auth.setupGit")(function* (
-  input: {
-    readonly hostname?: string;
-    /** Set up a host gh does not know. Needs `hostname`. */
-    readonly force?: boolean;
-  } = {},
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const args = ["auth", "setup-git", ...hostArgs(input.hostname)];
-
-  if (input.force) args.push("--force");
-  yield* gh.execute(args, options);
-});
-
-/** Switch the active account for a host. */
-export const switchAccount = Effect.fn("Auth.switchAccount")(function* (
-  input: { readonly hostname?: string; readonly user?: string },
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const args = ["auth", "switch", ...hostArgs(input.hostname)];
-
-  if (input.user !== undefined) args.push("--user", input.user);
-  yield* gh.execute(args, options);
-});
+  return Layer.unwrap(
+    Token.fromGhCli(hostname === undefined ? {} : { hostname }, options).pipe(
+      Effect.map((token) =>
+        githubLayer({
+          ...(url !== undefined && { baseUrl: url }),
+          ...settings,
+          token,
+        }),
+      ),
+      Effect.provide(ghLayer()),
+    ),
+  );
+};

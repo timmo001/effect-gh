@@ -1,10 +1,18 @@
-import { Effect, Schema } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
-import { decodeOptions, positiveInteger, repository } from "./internal.js";
+import { Effect, Predicate, Schema } from "effect";
+import * as Api from "./api.js";
+import { attachOne } from "./attachment.js";
+import { GitHubInvalidOptionsError, type GitHubError } from "./errors.js";
+import {
+  decodeOptions,
+  positiveInteger,
+  repoRequest,
+  repository,
+  resolveReference,
+} from "./internal.js";
 
 /**
- * Issue artifacts are in private preview: gh refuses them on repositories that
- * aren't enrolled.
+ * Issue artifacts are in public preview: GitHub refuses them on repositories
+ * that aren't enrolled.
  */
 export const Type = Schema.Literals([
   "generic",
@@ -22,7 +30,6 @@ export const Actor = Schema.NullOr(
 
 export type Actor = typeof Actor.Type;
 
-/** `gh issue artifact list --json` fields. */
 export const Artifact = Schema.Struct({
   id: Schema.Int,
   number: positiveInteger,
@@ -53,7 +60,7 @@ export const Version = Schema.Struct({
 
 export interface Version extends Schema.Schema.Type<typeof Version> {}
 
-/** `gh issue artifact view --json` fields: an artifact and its edit history, newest first. */
+/** An artifact and its edit history, newest first. */
 export const ArtifactWithVersions = Schema.Struct({
   ...Artifact.fields,
   versions: Schema.Array(Version),
@@ -63,74 +70,112 @@ export interface ArtifactWithVersions extends Schema.Schema.Type<
   typeof ArtifactWithVersions
 > {}
 
-const artifactFields = Object.keys(Artifact.fields).join(",");
+const RestArtifact = Schema.Struct({
+  id: Schema.Int,
+  html_url: Schema.optionalKey(Schema.String),
+  number: positiveInteger,
+  type: Type,
+  name: Schema.String,
+  body: Schema.String,
+  body_html: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  description: Schema.String,
+  creator: Actor,
+  updated_by_actor: Actor,
+  created_at: Schema.NullOr(Schema.String),
+  updated_at: Schema.NullOr(Schema.String),
+});
 
-/** What gh did with one artifact, from a piped create, edit or download line. */
+const RestVersion = Schema.Struct({
+  version: positiveInteger,
+  name: Schema.String,
+  body: Schema.String,
+  body_html: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  created_at: Schema.NullOr(Schema.String),
+  actor: Actor,
+});
+
+const RestArtifactPage = Schema.Struct({
+  artifact: RestArtifact,
+  has_next_page: Schema.Boolean,
+  versions: Schema.Array(RestVersion),
+});
+
+const fromRest = (
+  artifact: typeof RestArtifact.Type,
+): typeof Artifact.Type => ({
+  id: artifact.id,
+  number: artifact.number,
+  name: artifact.name,
+  type: artifact.type,
+  description: artifact.description,
+  body: artifact.body,
+  bodyHtml: artifact.body_html ?? "",
+  url: artifact.html_url ?? "",
+  creator: artifact.creator,
+  createdAt: artifact.created_at,
+  updatedByActor: artifact.updated_by_actor,
+  updatedAt: artifact.updated_at,
+});
+
+const versionFromRest = (version: typeof RestVersion.Type): Version => ({
+  version: version.version,
+  name: version.name,
+  body: version.body,
+  bodyHtml: version.body_html ?? "",
+  createdAt: version.created_at,
+  actor: version.actor,
+});
+
+/** What happened to one artifact. */
 export interface Result {
   readonly status: "created" | "updated" | "restored" | "skipped" | "failed";
-  /** Absent for a failure that never got a number, such as a create that failed. */
   readonly number?: number;
-  /** The artifact's name, or the path a download wrote. */
+  /** The artifact's name. */
   readonly name: string;
-  /** The file or URL as given, empty when there was none. */
+  /** What the artifact was made from, empty when it was given directly. */
   readonly source: string;
-  /** Why it was skipped or failed, or what else failed for a saved artifact; empty otherwise. */
+  /** Why it was skipped or failed; empty otherwise. */
   readonly reason: string;
 }
 
-const statuses: ReadonlyArray<Result["status"]> = [
-  "created",
-  "updated",
-  "restored",
-  "skipped",
-  "failed",
-];
-
-const isStatus = (value: string): value is Result["status"] =>
-  statuses.some((status) => status === value);
-
-/**
- * Parse piped `gh issue artifact create`, `edit` and `download` output: one
- * tab-separated `status number name source reason` line per artifact. gh exits
- * 1 after any failure, so pass `GhCommandError.stdout` here to see which
- * artifacts were still saved.
- */
-export const parseResults = (output: string): ReadonlyArray<Result> =>
-  output.split("\n").flatMap((line): ReadonlyArray<Result> => {
-    const [status = "", number = "", name = "", source = "", reason = ""] =
-      line.split("\t");
-
-    if (!isStatus(status)) return [];
-
-    const parsed = Number(number);
-
-    return [
-      number !== "" && Number.isInteger(parsed)
-        ? { status, number: parsed, name, source, reason }
-        : { status, name, source, reason },
-    ];
-  });
-
 const IssueReference = Schema.Union([positiveInteger, Schema.NonEmptyString]);
 
-const repoArgs = (repo: string | undefined) =>
-  repo === undefined ? [] : ["--repo", repo];
-
-/** Options shared by every artifact command. */
+/** Options shared by every artifact function. */
 export interface RepoOptions {
-  /** Select [HOST/]OWNER/REPO instead of the working directory's repository. */
+  /** [HOST/]OWNER/REPO. Optional only when the issue is given as a URL. */
   readonly repo?: string;
 }
 
-const ListOptions = Schema.Struct({
+const Target = Schema.Struct({
+  issue: IssueReference,
   repo: Schema.optionalKey(repository),
+});
+
+const targetOf = Effect.fn("IssueArtifact.target")(function* (
+  issue: number | string,
+  repo: string | undefined,
+) {
+  const checked = yield* decodeOptions(Target, {
+    issue,
+    ...(repo !== undefined && { repo }),
+  });
+
+  return yield* resolveReference(checked.issue, checked.repo);
+});
+
+const artifactPath = (issue: { readonly number: number }, artifact?: number) =>
+  artifact === undefined
+    ? `issues/${issue.number}/artifacts`
+    : `issues/${issue.number}/artifacts/${artifact}`;
+
+const ListOptions = Schema.Struct({
   type: Schema.optionalKey(Type),
   limit: Schema.optionalKey(positiveInteger),
 });
 
 /** Options for {@link list}. */
 export interface ListOptions extends RepoOptions {
-  /** Only this type; `generic` and `plan` each list both kinds of document. */
+  /** Only this type. */
   readonly type?: Type;
   /** Maximum artifacts; every artifact is listed without it. */
   readonly limit?: number;
@@ -140,41 +185,75 @@ export interface ListOptions extends RepoOptions {
 export const list = Effect.fn("IssueArtifact.list")(function* (
   issue: number | string,
   options: ListOptions = {},
-  execution?: GhOptions,
 ) {
-  const input = yield* decodeOptions(
-    Schema.Struct({ issue: IssueReference, options: ListOptions }),
-    { issue, options },
-  );
+  const target = yield* targetOf(issue, options.repo);
 
-  const gh = yield* Gh;
+  const { type, limit } = yield* decodeOptions(ListOptions, {
+    ...(options.type !== undefined && { type: options.type }),
+    ...(options.limit !== undefined && { limit: options.limit }),
+  });
 
-  return yield* gh.json(
-    [
-      "issue",
-      "artifact",
-      "list",
-      "--json",
-      artifactFields,
-      ...repoArgs(input.options.repo),
-      ...(input.options.type === undefined
-        ? []
-        : ["--type", input.options.type]),
-      ...(input.options.limit === undefined
-        ? []
-        : ["--limit", String(input.options.limit)]),
-      "--",
-      String(input.issue),
-    ],
-    Schema.Array(Artifact),
-    execution,
-  );
+  const perPage = Math.min(limit ?? 100, 100);
+  const artifacts: Array<Artifact> = [];
+
+  for (let page = 1; ; page++) {
+    const items = yield* Api.json(
+      repoRequest(target.repo, artifactPath(target), {
+        method: "GET",
+        query: { per_page: perPage, page, ...(type !== undefined && { type }) },
+      }),
+      Schema.Array(RestArtifact),
+    );
+
+    artifacts.push(...items.map(fromRest));
+
+    if (
+      items.length < perPage ||
+      (limit !== undefined && artifacts.length >= limit)
+    )
+      break;
+  }
+
+  return limit === undefined ? artifacts : artifacts.slice(0, limit);
 });
 
-const Target = Schema.Struct({
-  issue: IssueReference,
-  artifact: positiveInteger,
-  repo: Schema.optionalKey(repository),
+const ArtifactNumber = Schema.Struct({ artifact: positiveInteger });
+
+const fetchArtifact = Effect.fn("IssueArtifact.fetch")(function* (
+  issue: number | string,
+  artifact: number,
+  repo: string | undefined,
+) {
+  const target = yield* targetOf(issue, repo);
+  yield* decodeOptions(ArtifactNumber, { artifact });
+
+  const request = (page: number) =>
+    repoRequest(target.repo, artifactPath(target, artifact), {
+      method: "GET",
+      query: { per_page: 100, page },
+    });
+
+  const first = yield* Api.json(
+    request(1),
+    Schema.Union([RestArtifactPage, RestArtifact]),
+  );
+
+  if (!("artifact" in first))
+    return {
+      target,
+      found: { ...fromRest(first), versions: [] },
+    };
+
+  const versions = first.versions.map(versionFromRest);
+  let more = first.has_next_page;
+
+  for (let page = 2; more; page++) {
+    const next = yield* Api.json(request(page), RestArtifactPage);
+    versions.push(...next.versions.map(versionFromRest));
+    more = next.has_next_page;
+  }
+
+  return { target, found: { ...fromRest(first.artifact), versions } };
 });
 
 /** View an artifact with its edit history, newest version first. */
@@ -182,95 +261,68 @@ export const view = Effect.fn("IssueArtifact.view")(function* (
   issue: number | string,
   artifact: number,
   options: RepoOptions = {},
-  execution?: GhOptions,
 ) {
-  const target = yield* decodeOptions(Target, { ...options, issue, artifact });
-  const gh = yield* Gh;
+  const { found } = yield* fetchArtifact(issue, artifact, options.repo);
 
-  return yield* gh.json(
-    [
-      "issue",
-      "artifact",
-      "view",
-      "--json",
-      `${artifactFields},versions`,
-      ...repoArgs(target.repo),
-      "--",
-      String(target.issue),
-      String(target.artifact),
-    ],
-    ArtifactWithVersions,
-    execution,
-  );
+  return found satisfies ArtifactWithVersions;
 });
 
 /** Content shared by {@link create} and {@link edit}. */
 export interface ContentInput {
-  /** Text for a single document, or the URL of a link being edited. */
+  /** The document's text, or a link's URL. */
   readonly body?: string;
-  /** Read the content from a file; `-` reads `GhOptions.stdin`. */
-  readonly bodyFile?: string;
   /** Image or video files to upload and reference, as `<file>` or `<file>#<alt text>`. */
   readonly attachments?: ReadonlyArray<string>;
 }
 
-const contentArgs = (input: ContentInput) => [
-  ...(input.body === undefined ? [] : ["--body", input.body]),
-  ...(input.bodyFile === undefined ? [] : ["--body-file", input.bodyFile]),
-  ...(input.attachments ?? []).flatMap((file) => ["--attach", file]),
-];
-
 /** Input for {@link create}. */
 export interface CreateInput extends RepoOptions, ContentInput {
-  /**
-   * Files (`<file>` or `<file>#<name>`) and URLs, one artifact each. Leave
-   * empty with `body` or `bodyFile`.
-   */
-  readonly sources?: ReadonlyArray<string>;
-  /** Name for a single artifact. Required with `body`. */
-  readonly name?: string;
-  /** Type for every document, whatever its extension. Links can't take one. */
-  readonly type?: Exclude<Type, "link">;
+  /** The artifact's name. */
+  readonly name: string;
+  /** The document's text, or a link's URL. */
+  readonly body: string;
+  /** Defaults to `generic`. */
+  readonly type?: Type;
 }
 
-const CreateOptions = Schema.Struct({
-  issue: IssueReference,
-  repo: Schema.optionalKey(repository),
-  type: Schema.optionalKey(
-    Schema.Literals(["generic", "plan", "embedded_html"]),
-  ),
-});
+const describe = (error: GitHubError) =>
+  Predicate.isTagged(error, "GitHubHttpError") ? error.message : error._tag;
 
-/**
- * Create one artifact for each file or URL, or one from `body` or `bodyFile`,
- * and return a {@link Result} for each.
- */
+/** Create one artifact from `name` and `body`, and return its {@link Result}. */
 export const create = Effect.fn("IssueArtifact.create")(function* (
   issue: number | string,
   input: CreateInput,
-  execution?: GhOptions,
 ) {
-  const checked = yield* decodeOptions(CreateOptions, { ...input, issue });
+  const target = yield* targetOf(issue, input.repo);
+  const body = yield* attachOne(input.body, input.attachments, target);
 
-  const gh = yield* Gh;
-
-  const output = yield* gh.execute(
-    [
-      "issue",
-      "artifact",
-      "create",
-      ...repoArgs(checked.repo),
-      ...contentArgs(input),
-      ...(input.name === undefined ? [] : ["--name", input.name]),
-      ...(checked.type === undefined ? [] : ["--type", checked.type]),
-      "--",
-      String(checked.issue),
-      ...(input.sources ?? []),
-    ],
-    execution,
+  return yield* Api.json(
+    repoRequest(target.repo, artifactPath(target), {
+      method: "POST",
+      body: {
+        name: input.name,
+        body,
+        ...(input.type !== undefined && { type: input.type }),
+      },
+    }),
+    RestArtifact,
+  ).pipe(
+    Effect.match({
+      onFailure: (error): Result => ({
+        status: "failed",
+        name: input.name,
+        source: "",
+        reason: describe(error),
+      }),
+      onSuccess: (created): Result => ({
+        status: "created",
+        number: created.number,
+        name: created.name,
+        source: "",
+        reason: "",
+      }),
+    }),
   );
-
-  return parseResults(output.stdout);
 });
 
 /**
@@ -287,152 +339,111 @@ export const edit = Effect.fn("IssueArtifact.edit")(function* (
   issue: number | string,
   artifact: number,
   input: EditInput,
-  execution?: GhOptions,
 ) {
-  const target = yield* decodeOptions(
+  const checked = yield* decodeOptions(
     Schema.Struct({
-      ...Target.fields,
+      ...ArtifactNumber.fields,
       restoreVersion: Schema.optionalKey(positiveInteger),
     }),
-    { ...input, issue, artifact },
+    {
+      artifact,
+      ...(input.restoreVersion !== undefined && {
+        restoreVersion: input.restoreVersion,
+      }),
+    },
   );
 
-  const gh = yield* Gh;
+  const { target, found } = yield* fetchArtifact(issue, artifact, input.repo);
 
-  const output = yield* gh.execute(
-    [
-      "issue",
-      "artifact",
-      "edit",
-      ...repoArgs(target.repo),
-      ...contentArgs(input),
-      ...(input.name === undefined ? [] : ["--name", input.name]),
-      ...(target.restoreVersion === undefined
-        ? []
-        : ["--restore-version", String(target.restoreVersion)]),
-      "--",
-      String(target.issue),
-      String(target.artifact),
-    ],
-    execution,
+  const restored =
+    checked.restoreVersion === undefined
+      ? undefined
+      : found.versions.find(
+          (version) => version.version === checked.restoreVersion,
+        );
+
+  if (checked.restoreVersion !== undefined && restored === undefined)
+    return yield* new GitHubInvalidOptionsError({
+      cause: new Error(
+        `Artifact ${artifact} has no version ${checked.restoreVersion}`,
+      ),
+    });
+
+  const body =
+    restored !== undefined
+      ? restored.body
+      : input.body === undefined
+        ? undefined
+        : yield* attachOne(input.body, input.attachments, target);
+
+  const name = restored?.name ?? input.name;
+
+  const updated = yield* Api.json(
+    repoRequest(target.repo, artifactPath(target, artifact), {
+      method: "PATCH",
+      body: {
+        ...(name !== undefined && { name }),
+        ...(body !== undefined && { body }),
+      },
+    }),
+    RestArtifact,
   );
 
-  return parseResults(output.stdout);
-});
-
-const DownloadOptions = Schema.Struct({
-  issue: IssueReference,
-  repo: Schema.optionalKey(repository),
-  artifacts: Schema.optionalKey(Schema.Array(positiveInteger)),
-  version: Schema.optionalKey(positiveInteger),
-});
-
-/** Input for {@link download}. */
-export interface DownloadInput extends RepoOptions {
-  /** Artifact numbers; every artifact on the issue without them. */
-  readonly artifacts?: ReadonlyArray<number>;
-  /** Directory for `<number>-<name>` files, defaults to the working directory. */
-  readonly directory?: string;
-  /** Path for a single artifact instead of `directory`. */
-  readonly output?: string;
-  /** Overwrite existing files. */
-  readonly clobber?: boolean;
-  /** Leave existing files alone and report them as skipped. */
-  readonly skipExisting?: boolean;
-  /** An earlier version of a single artifact. */
-  readonly version?: number;
-}
-
-const downloadArgs = (
-  checked: typeof DownloadOptions.Type,
-  input: Omit<DownloadInput, "artifacts" | "repo" | "version">,
-) => [
-  "issue",
-  "artifact",
-  "download",
-  ...repoArgs(checked.repo),
-  ...(input.directory === undefined ? [] : ["--dir", input.directory]),
-  ...(input.output === undefined ? [] : ["--output", input.output]),
-  ...(input.clobber ? ["--clobber"] : []),
-  ...(input.skipExisting ? ["--skip-existing"] : []),
-  ...(checked.version === undefined
-    ? []
-    : ["--version", String(checked.version)]),
-  "--",
-  String(checked.issue),
-  ...(checked.artifacts ?? []).map(String),
-];
-
-const checkDownload = (issue: number | string, input: DownloadInput) =>
-  decodeOptions(DownloadOptions, { ...input, issue });
-
-/** Download artifacts to files and return a {@link Result} for each, named by the path written. */
-export const download = Effect.fn("IssueArtifact.download")(function* (
-  issue: number | string,
-  input: DownloadInput = {},
-  execution?: GhOptions,
-) {
-  const checked = yield* checkDownload(issue, input);
-  const gh = yield* Gh;
-  const output = yield* gh.execute(downloadArgs(checked, input), execution);
-
-  return parseResults(output.stdout);
+  return {
+    status: restored === undefined ? "updated" : "restored",
+    number: updated.number,
+    name: updated.name,
+    source: "",
+    reason: "",
+  } satisfies Result;
 });
 
 /**
- * Read one artifact's content, or an earlier version's, as gh would write it
- * to a file: a link becomes a `.url` Internet Shortcut.
+ * Read one artifact's content, or an earlier version's: a document's text or
+ * a link's URL.
  */
 export const content = Effect.fn("IssueArtifact.content")(function* (
   issue: number | string,
   artifact: number,
   options: RepoOptions & { readonly version?: number } = {},
-  execution?: GhOptions,
 ) {
-  const checked = yield* checkDownload(issue, {
-    ...options,
-    artifacts: [artifact],
-  });
+  const { found } = yield* fetchArtifact(issue, artifact, options.repo);
 
-  const gh = yield* Gh;
+  if (options.version === undefined) return found.body;
 
-  const output = yield* gh.execute(
-    downloadArgs(checked, { output: "-" }),
-    execution,
+  const version = found.versions.find(
+    (entry) => entry.version === options.version,
   );
 
-  return output.stdout;
+  if (version === undefined)
+    return yield* new GitHubInvalidOptionsError({
+      cause: new Error(
+        `Artifact ${artifact} has no version ${options.version}`,
+      ),
+    });
+
+  return version.body;
 });
 
-/** Delete artifacts from an issue without a prompt. Deleted artifacts can't be restored. */
+/** Delete artifacts from an issue. Deleted artifacts can't be restored. */
 export const remove = Effect.fn("IssueArtifact.remove")(function* (
   issue: number | string,
   artifacts: ReadonlyArray<number>,
   options: RepoOptions = {},
-  execution?: GhOptions,
 ) {
   const checked = yield* decodeOptions(
     Schema.Struct({
-      issue: IssueReference,
       artifacts: Schema.Array(positiveInteger).check(Schema.isMinLength(1)),
-      repo: Schema.optionalKey(repository),
     }),
-    { ...options, issue, artifacts },
+    { artifacts },
   );
 
-  const gh = yield* Gh;
+  const target = yield* targetOf(issue, options.repo);
 
-  yield* gh.execute(
-    [
-      "issue",
-      "artifact",
-      "delete",
-      "--yes",
-      ...repoArgs(checked.repo),
-      "--",
-      String(checked.issue),
-      ...checked.artifacts.map(String),
-    ],
-    execution,
-  );
+  for (const artifact of checked.artifacts)
+    yield* Api.empty(
+      repoRequest(target.repo, artifactPath(target, artifact), {
+        method: "DELETE",
+      }),
+    );
 });

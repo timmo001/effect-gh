@@ -22,7 +22,7 @@ import {
   GhTimeoutError,
   layer,
   type GhError,
-} from "../src/index.js";
+} from "../src/cli/index.js";
 import { fakeSpawner, textStream } from "./helpers.js";
 
 test("construction is lazy, captures the spawner and passes literal argv and options", async () => {

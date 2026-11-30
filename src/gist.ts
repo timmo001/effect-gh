@@ -1,15 +1,31 @@
 import { Effect, Schema } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
+import * as Api from "./api.js";
+import { GitHubInvalidOptionsError } from "./errors.js";
+import type { GitHubError } from "./errors.js";
+import type { GitHub } from "./http.js";
 
-/** Input for {@link create}: files on disk, or `content` sent on stdin. */
+/** The gist ID from an ID or a gist URL. */
+const gistId = (gist: string) =>
+  encodeURIComponent(
+    gist
+      .replace(/[?#].*$/, "")
+      .replace(/\/+$/, "")
+      .split("/")
+      .at(-1) ?? gist,
+  );
+
+const invalid = (message: string) =>
+  new GitHubInvalidOptionsError({ cause: new Error(message) });
+
+/** Input for {@link create}: files by name with their contents, or one file's `content`. */
 export type CreateInput = (
   | {
-      /** Paths, or patterns gh expands. */
-      readonly files: ReadonlyArray<string>;
+      /** File contents by file name. */
+      readonly files: Readonly<Record<string, string>>;
     }
   | {
       readonly content: string;
-      /** Name of the file the content becomes. */
+      /** Name of the file the content becomes, `gistfile1.txt` by default. */
       readonly filename?: string;
     }
 ) & {
@@ -18,41 +34,42 @@ export type CreateInput = (
   readonly public?: boolean;
 };
 
+const Created = Schema.Struct({ html_url: Schema.String });
+
 /** Create a gist and return its URL. */
 export const create = Effect.fn("Gist.create")(function* (
   input: CreateInput,
-  options?: Omit<GhOptions, "stdin">,
-) {
-  const gh = yield* Gh;
-  const args = ["gist", "create"];
+): Effect.fn.Return<{ readonly url: string }, GitHubError, GitHub> {
+  const files =
+    "files" in input
+      ? input.files
+      : { [input.filename ?? "gistfile1.txt"]: input.content };
 
-  if (input.description !== undefined) args.push("--desc", input.description);
+  const created = yield* Api.json(
+    {
+      endpoint: "gists",
+      method: "POST",
+      body: {
+        ...(input.description !== undefined && {
+          description: input.description,
+        }),
+        public: input.public === true,
+        files: Object.fromEntries(
+          Object.entries(files).map(([name, content]) => [name, { content }]),
+        ),
+      },
+    },
+    Created,
+  );
 
-  if (input.public) args.push("--public");
-
-  if ("files" in input) {
-    args.push("--", ...input.files);
-    const output = yield* gh.execute(args, options);
-
-    return { url: output.stdout.trim().split("\n").at(-1) ?? "" };
-  }
-
-  if (input.filename !== undefined) args.push("--filename", input.filename);
-  args.push("-");
-
-  const output = yield* gh.execute(args, { ...options, stdin: input.content });
-
-  return { url: output.stdout.trim().split("\n").at(-1) ?? "" };
+  return { url: created.html_url };
 });
 
-/** Delete a gist by ID or URL without prompting. */
+/** Delete a gist by ID or URL. */
 export const remove = Effect.fn("Gist.remove")(function* (
   gist: string,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-
-  yield* gh.execute(["gist", "delete", "--yes", "--", gist], options);
+): Effect.fn.Return<void, GitHubError, GitHub> {
+  yield* Api.empty({ endpoint: `gists/${gistId(gist)}`, method: "DELETE" });
 });
 
 /** Input for {@link edit}. */
@@ -60,38 +77,36 @@ export interface EditInput {
   /** Gist ID or URL. */
   readonly gist: string;
   readonly description?: string;
-  /** Local file to add to the gist. */
-  readonly add?: string;
+  /** File contents by name, added to the gist or replacing the file of that name. */
+  readonly files?: Readonly<Record<string, string>>;
   /** Name of a file to remove from the gist. */
   readonly remove?: string;
-  /** Gist file to replace with the contents of `file`. */
-  readonly filename?: string;
-  /** Local file whose contents replace `filename`. */
-  readonly file?: string;
 }
 
-/**
- * Change a gist's description or files. Pass at least one change: gh would
- * otherwise open an editor.
- */
+/** Change a gist's description or files. */
 export const edit = Effect.fn("Gist.edit")(function* (
   input: EditInput,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const args = ["gist", "edit"];
-
-  if (input.description !== undefined) args.push("--desc", input.description);
-
-  if (input.add !== undefined) args.push("--add", input.add);
-
-  if (input.remove !== undefined) args.push("--remove", input.remove);
-
-  if (input.filename !== undefined) args.push("--filename", input.filename);
-  args.push("--", input.gist);
-
-  if (input.file !== undefined) args.push(input.file);
-  yield* gh.execute(args, options);
+): Effect.fn.Return<void, GitHubError, GitHub> {
+  yield* Api.empty({
+    endpoint: `gists/${gistId(input.gist)}`,
+    method: "PATCH",
+    body: {
+      ...(input.description !== undefined && {
+        description: input.description,
+      }),
+      ...((input.files !== undefined || input.remove !== undefined) && {
+        files: {
+          ...Object.fromEntries(
+            Object.entries(input.files ?? {}).map(([name, content]) => [
+              name,
+              { content },
+            ]),
+          ),
+          ...(input.remove !== undefined && { [input.remove]: null }),
+        },
+      }),
+    },
+  });
 });
 
 /** A gist as a `gh gist list` row. */
@@ -106,28 +121,13 @@ export const Gist = Schema.Struct({
 
 export interface Gist extends Schema.Schema.Type<typeof Gist> {}
 
-/** Parse `gh gist list`, which has no JSON output: tab-separated id, description, file count, visibility and update time. */
-export const parseList = (output: string): ReadonlyArray<Gist> =>
-  output
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => {
-      const [
-        id = "",
-        description = "",
-        files = "",
-        visibility = "",
-        updated = "",
-      ] = line.split("\t").map((field) => field.trim());
-
-      return Gist.make({
-        id,
-        description,
-        files: Number.parseInt(files, 10) || 0,
-        public: visibility === "public",
-        updatedAt: updated,
-      });
-    });
+const RestGist = Schema.Struct({
+  id: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  files: Schema.Record(Schema.String, Schema.Unknown),
+  public: Schema.Boolean,
+  updated_at: Schema.String,
+});
 
 /** Your gists, up to `limit` (10 by default). */
 export const list = Effect.fn("Gist.list")(function* (
@@ -137,81 +137,92 @@ export const list = Effect.fn("Gist.list")(function* (
     readonly filter?: string;
     readonly visibility?: "public" | "secret";
   } = {},
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const args = ["gist", "list"];
+): Effect.fn.Return<ReadonlyArray<Gist>, GitHubError, GitHub> {
+  const pattern = yield* Effect.try({
+    try: () =>
+      input.filter === undefined ? undefined : new RegExp(input.filter),
+    catch: (cause) => new GitHubInvalidOptionsError({ cause }),
+  });
 
-  if (input.limit !== undefined) args.push("--limit", String(input.limit));
+  const pages = yield* Api.pages(
+    { endpoint: "gists", method: "GET", query: { per_page: 100 } },
+    Schema.Array(RestGist),
+  );
 
-  if (input.filter !== undefined) args.push("--filter", input.filter);
-
-  if (input.visibility !== undefined) args.push(`--${input.visibility}`);
-
-  return parseList((yield* gh.execute(args, options)).stdout);
+  return pages
+    .flat()
+    .filter(
+      (gist) =>
+        (input.visibility === undefined ||
+          gist.public === (input.visibility === "public")) &&
+        (pattern === undefined ||
+          pattern.test(gist.description ?? "") ||
+          Object.keys(gist.files).some((name) => pattern.test(name))),
+    )
+    .slice(0, input.limit ?? 10)
+    .map((gist) => ({
+      id: gist.id,
+      description: gist.description ?? "",
+      files: Object.keys(gist.files).length,
+      public: gist.public,
+      updatedAt: gist.updated_at,
+    }));
 });
 
 /** Rename a file in a gist. */
-export const rename = Effect.fn("Gist.rename")(function* (
-  input: {
-    /** Gist ID or URL. */
-    readonly gist: string;
-    readonly oldFilename: string;
-    readonly newFilename: string;
-  },
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-
-  yield* gh.execute(
-    ["gist", "rename", "--", input.gist, input.oldFilename, input.newFilename],
-    options,
-  );
+export const rename = Effect.fn("Gist.rename")(function* (input: {
+  /** Gist ID or URL. */
+  readonly gist: string;
+  readonly oldFilename: string;
+  readonly newFilename: string;
+}): Effect.fn.Return<void, GitHubError, GitHub> {
+  yield* Api.empty({
+    endpoint: `gists/${gistId(input.gist)}`,
+    method: "PATCH",
+    body: { files: { [input.oldFilename]: { filename: input.newFilename } } },
+  });
 });
 
-/** The raw contents of a gist, or of one file with `filename`. */
-export const view = Effect.fn("Gist.view")(function* (
-  input: { readonly gist: string; readonly filename?: string },
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-  const args = ["gist", "view", "--raw"];
+const GistFiles = Schema.Struct({
+  files: Schema.Record(
+    Schema.String,
+    Schema.Struct({ content: Schema.optionalKey(Schema.String) }),
+  ),
+});
 
-  if (input.filename !== undefined) args.push("--filename", input.filename);
-  args.push("--", input.gist);
+const files = (gist: string) =>
+  Api.json(
+    { endpoint: `gists/${gistId(gist)}`, method: "GET" },
+    GistFiles,
+  ).pipe(Effect.map((found) => found.files));
 
-  return (yield* gh.execute(args, options)).stdout;
+/**
+ * The contents of a gist, or of one file with `filename`. Without a filename the
+ * files are joined in order. Files too large for the API's inline content come
+ * back empty.
+ */
+export const view = Effect.fn("Gist.view")(function* (input: {
+  readonly gist: string;
+  readonly filename?: string;
+}): Effect.fn.Return<string, GitHubError, GitHub> {
+  const found = yield* files(input.gist);
+
+  if (input.filename === undefined)
+    return Object.values(found)
+      .map((file) => file.content ?? "")
+      .join("");
+
+  const file = found[input.filename];
+
+  if (file === undefined)
+    return yield* invalid(`No file ${input.filename} in gist ${input.gist}`);
+
+  return file.content ?? "";
 });
 
 /** The file names in a gist. */
 export const viewFiles = Effect.fn("Gist.viewFiles")(function* (
   gist: string,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-
-  const output = yield* gh.execute(
-    ["gist", "view", "--files", "--", gist],
-    options,
-  );
-
-  return output.stdout.split("\n").filter((line) => line.trim() !== "");
-});
-
-/** Clone a gist by ID or URL into `directory`, or a directory named for it. */
-export const clone = Effect.fn("Gist.clone")(function* (
-  input: { readonly gist: string; readonly directory?: string },
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-
-  yield* gh.execute(
-    [
-      "gist",
-      "clone",
-      input.gist,
-      ...(input.directory === undefined ? [] : [input.directory]),
-    ],
-    options,
-  );
+): Effect.fn.Return<ReadonlyArray<string>, GitHubError, GitHub> {
+  return Object.keys(yield* files(gist));
 });

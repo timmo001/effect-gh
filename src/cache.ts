@@ -1,5 +1,9 @@
 import { Effect, Schema } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
+import * as Api from "./api.js";
+import { GitHubInvalidOptionsError } from "./errors.js";
+import type { GitHubError } from "./errors.js";
+import type { GitHub } from "./http.js";
+import { repoPages, repoRequest } from "./internal.js";
 
 /** A GitHub Actions cache as `gh cache list` returns it. */
 export const Item = Schema.Struct({
@@ -14,13 +18,24 @@ export const Item = Schema.Struct({
 
 export interface Item extends Schema.Schema.Type<typeof Item> {}
 
-/** `--repo` arguments; gh selects the working directory's repository without them. */
-const repoArgs = (repo: string | undefined) =>
-  repo === undefined ? [] : ["--repo", repo];
+const RestPage = Schema.Struct({
+  actions_caches: Schema.Array(
+    Schema.Struct({
+      id: Schema.Int,
+      key: Schema.String,
+      ref: Schema.String,
+      version: Schema.String,
+      size_in_bytes: Schema.Int,
+      created_at: Schema.String,
+      last_accessed_at: Schema.String,
+    }),
+  ),
+});
 
 /** Input for {@link list}. */
 export interface ListInput {
-  readonly repo?: string;
+  /** [HOST/]OWNER/REPO. */
+  readonly repo: string;
   /** At most this many caches, 30 by default. */
   readonly limit?: number;
   /** Only caches whose key starts with this prefix. */
@@ -35,40 +50,43 @@ export interface ListInput {
 
 /** List a repository's Actions caches. */
 export const list = Effect.fn("Cache.list")(function* (
-  input: ListInput = {},
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
-
-  return yield* gh.json(
-    [
-      "cache",
-      "list",
-      ...repoArgs(input.repo),
-      ...(input.limit === undefined ? [] : ["--limit", String(input.limit)]),
-      ...(input.key === undefined ? [] : ["--key", input.key]),
-      ...(input.ref === undefined ? [] : ["--ref", input.ref]),
-      ...(input.sort === undefined ? [] : ["--sort", input.sort]),
-      ...(input.order === undefined ? [] : ["--order", input.order]),
-      "--json",
-      Object.keys(Item.fields).join(","),
-    ],
-    Schema.Array(Item),
-    options,
+  input: ListInput,
+): Effect.fn.Return<ReadonlyArray<Item>, GitHubError, GitHub> {
+  const pages = yield* Api.pages(
+    repoPages(input.repo, "actions/caches", {
+      sort: input.sort ?? "last_accessed_at",
+      direction: input.order ?? "desc",
+      ...(input.key !== undefined && { key: input.key }),
+      ...(input.ref !== undefined && { ref: input.ref }),
+    }),
+    RestPage,
   );
+
+  return pages
+    .flatMap((page) => page.actions_caches)
+    .slice(0, input.limit ?? 30)
+    .map((cache) => ({
+      id: cache.id,
+      key: cache.key,
+      ref: cache.ref,
+      version: cache.version,
+      sizeInBytes: cache.size_in_bytes,
+      createdAt: cache.created_at,
+      lastAccessedAt: cache.last_accessed_at,
+    }));
 });
 
 /** Input for {@link remove}: one cache by ID, one by key, or every cache. */
 export type RemoveInput =
-  | { readonly repo?: string; readonly id: number }
+  | { readonly repo: string; readonly id: number }
   | {
-      readonly repo?: string;
+      readonly repo: string;
       readonly key: string;
       /** Only the cache with this key on this ref. */
       readonly ref?: string;
     }
   | {
-      readonly repo?: string;
+      readonly repo: string;
       readonly all: true;
       /** Only the caches of this ref. */
       readonly ref?: string;
@@ -79,28 +97,41 @@ export type RemoveInput =
 /** Delete a cache by ID or key, or all caches with `all`. */
 export const remove = Effect.fn("Cache.remove")(function* (
   input: RemoveInput,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
+): Effect.fn.Return<void, GitHubError, GitHub> {
+  if ("id" in input) {
+    yield* Api.empty(
+      repoRequest(input.repo, `actions/caches/${input.id}`, {
+        method: "DELETE",
+      }),
+    );
 
-  const base = ["cache", "delete", ...repoArgs(input.repo)];
+    return;
+  }
 
-  const args =
-    "id" in input
-      ? [...base, "--", String(input.id)]
-      : "key" in input
-        ? [
-            ...base,
-            ...(input.ref === undefined ? [] : ["--ref", input.ref]),
-            "--",
-            input.key,
-          ]
-        : [
-            ...base,
-            "--all",
-            ...(input.ref === undefined ? [] : ["--ref", input.ref]),
-            ...(input.succeedOnNoCaches ? ["--succeed-on-no-caches"] : []),
-          ];
+  if ("key" in input) {
+    yield* Api.empty(
+      repoRequest(input.repo, "actions/caches", {
+        method: "DELETE",
+        query: {
+          key: input.key,
+          ...(input.ref !== undefined && { ref: input.ref }),
+        },
+      }),
+    );
 
-  yield* gh.execute(args, options);
+    return;
+  }
+
+  const caches = yield* list({
+    repo: input.repo,
+    limit: Number.POSITIVE_INFINITY,
+    ...(input.ref !== undefined && { ref: input.ref }),
+  });
+
+  if (caches.length === 0 && !input.succeedOnNoCaches)
+    return yield* new GitHubInvalidOptionsError({
+      cause: new Error("No caches to delete"),
+    });
+
+  for (const cache of caches) yield* remove({ repo: input.repo, id: cache.id });
 });

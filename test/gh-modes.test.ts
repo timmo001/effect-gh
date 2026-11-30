@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { Effect, Layer } from "effect";
 import { ChildProcessSpawner } from "effect/process";
-import { Gh, GhCommandError, GhOutputLimitError, layer } from "../src/index.js";
+import {
+  Gh,
+  GhCommandError,
+  GhOutputLimitError,
+  layer,
+} from "../src/cli/index.js";
 import { fakeSpawner, textStream } from "./helpers.js";
 
 test("maxOutputBytes stops a command whose stdout passes the limit", async () => {

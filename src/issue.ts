@@ -1,5 +1,23 @@
-import { Effect, Predicate, Schema, Struct } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
+import { Effect, Schema, Struct } from "effect";
+import * as Api from "./api.js";
+import { attachOne } from "./attachment.js";
+import { GitHubDecodeError, GitHubInvalidOptionsError } from "./errors.js";
+import { flattenConnections, graphqlSelection, issueFields } from "./fields.js";
+import * as Graphql from "./graphql.js";
+import {
+  collectPages,
+  connection,
+  decodeOptions,
+  GraphqlActor,
+  Milestone,
+  onHost,
+  positiveInteger,
+  repoRequest,
+  repository,
+  resolveReference,
+  splitRepository,
+  type ResolvedReference,
+} from "./internal.js";
 
 export const IssueSummary = Schema.Struct({
   number: Schema.Int,
@@ -19,90 +37,68 @@ export const Issue = Schema.Struct({
 export interface Issue extends Schema.Schema.Type<typeof Issue> {}
 
 export interface ViewOptions {
-  /** Select [HOST/]OWNER/REPO instead of the working directory's repository. */
+  /** [HOST/]OWNER/REPO. Optional only when the issue is given as a URL. */
   readonly repo?: string;
 }
 
-export interface ListOptions extends ViewOptions {
+export interface ListOptions {
+  /** [HOST/]OWNER/REPO. */
+  readonly repo: string;
   /** Defaults to open. */
   readonly state?: "open" | "closed" | "all";
-  /** Maximum issues to fetch, defaults to gh's 30; not an unbounded list. */
+  /** Maximum issues to fetch, 30 by default; not an unbounded list. */
   readonly limit?: number;
-  /** Repeated gh label filters; comma-separated values follow gh's label syntax. */
+  /** Only issues with all of these labels. */
   readonly labels?: ReadonlyArray<string>;
   readonly assignee?: string;
+  /** GitHub issue search syntax, added to the filters. */
   readonly search?: string;
   /** Only issues of this issue type, by name. */
   readonly type?: string;
 }
 
-export class InvalidInput extends Schema.TaggedError<InvalidInput>()(
-  "IssueInvalidInput",
-  { cause: Schema.Defect() },
-) {}
-
-const positiveInteger = Schema.Int.check(Schema.isGreaterThan(0));
-
-const summaryFields = "number,title,url,state,updatedAt";
-
-/** Fetch a bounded list using gh's default state and limit unless overridden. */
-export const list = Effect.fn("Issue.list")(function* (
-  options: ListOptions = {},
-  execution?: GhOptions,
-) {
-  const args = ["issue", "list", "--json", summaryFields];
-
-  if (options.repo !== undefined) args.push("--repo", options.repo);
-
-  if (options.state !== undefined) args.push("--state", options.state);
-
-  if (options.limit !== undefined) {
-    const limit = yield* Schema.decodeEffect(positiveInteger)(
-      options.limit,
-    ).pipe(Effect.mapError((cause) => new InvalidInput({ cause })));
-
-    args.push("--limit", String(limit));
-  }
-
-  for (const label of options.labels ?? []) args.push("--label", label);
-
-  if (options.assignee !== undefined) args.push("--assignee", options.assignee);
-
-  if (options.search !== undefined) args.push("--search", options.search);
-
-  if (options.type !== undefined) args.push("--type", options.type);
-  const gh = yield* Gh;
-
-  return yield* gh.json(args, Schema.Array(IssueSummary), execution);
+const RestIssue = Schema.Struct({
+  id: Schema.Int,
+  node_id: Schema.String,
+  number: Schema.Int,
+  title: Schema.String,
+  html_url: Schema.String,
+  state: Schema.Literals(["open", "closed"]),
+  updated_at: Schema.String,
+  body: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
+
+const issueRef = (target: ResolvedReference, rest = "") =>
+  `issues/${target.number}${rest === "" ? "" : `/${rest}`}`;
+
+const resolve = (issue: number | string, repo: string | undefined) =>
+  resolveReference(issue, repo);
 
 /** View an issue by number or URL, including its body. */
 export const view = Effect.fn("Issue.view")(function* (
   issue: number | string,
   options: ViewOptions = {},
-  execution?: GhOptions,
 ) {
-  if (Predicate.isNumber(issue)) {
-    yield* Schema.decodeEffect(positiveInteger)(issue).pipe(
-      Effect.mapError((cause) => new InvalidInput({ cause })),
-    );
-  }
+  const target = yield* resolve(issue, options.repo);
 
-  const gh = yield* Gh;
-  const args = ["issue", "view", "--json", `${summaryFields},body`];
+  const found = yield* Api.json(
+    repoRequest(target.repo, issueRef(target), { method: "GET" }),
+    RestIssue,
+  );
 
-  if (options.repo !== undefined) args.push("--repo", options.repo);
-  args.push("--", String(issue));
-
-  return yield* gh.json(args, Issue, execution);
+  return {
+    number: found.number,
+    title: found.title,
+    url: found.html_url,
+    state: found.state === "open" ? "OPEN" : "CLOSED",
+    updatedAt: found.updated_at,
+    body: found.body ?? "",
+  } satisfies Issue;
 });
 
-const Author = Schema.Struct({ login: Schema.String });
+const Login = Schema.Struct({ login: Schema.String });
 
-/**
- * A parent, sub-issue or blocking issue, which may be in another repository.
- * gh leaves its repository out of the JSON, so read that from the URL.
- */
+/** A parent, sub-issue or blocking issue, which may be in another repository. */
 export const LinkedIssue = Schema.Struct({
   id: Schema.String,
   number: Schema.Int,
@@ -121,11 +117,18 @@ const linkedIssues = Schema.Struct({
 /** Every `gh issue --json` field the typed reads can select. */
 export const Fields = Schema.Struct({
   ...Issue.fields,
-  author: Author,
+  id: Schema.String,
+  createdAt: Schema.String,
+  closed: Schema.Boolean,
+  closedAt: Schema.NullOr(Schema.String),
+  stateReason: Schema.NullOr(Schema.String),
+  author: GraphqlActor,
+  assignees: Schema.Array(Login),
+  milestone: Schema.NullOr(Milestone),
   labels: Schema.Array(Schema.Struct({ name: Schema.String })),
   comments: Schema.Array(
     Schema.Struct({
-      author: Author,
+      author: Login,
       body: Schema.String,
       createdAt: Schema.String,
     }),
@@ -159,85 +162,207 @@ export type Selected<F extends ReadonlyArray<Field>> = Pick<Fields, F[number]>;
 const selection = <const F extends ReadonlyArray<Field>>(fields: F) =>
   Fields.mapFields(Struct.pick(fields));
 
-const repoArgs = (repo: string | undefined) =>
-  repo === undefined ? [] : ["--repo", repo];
+const decodeNodes = <S extends Schema.Constraint>(
+  schema: S,
+  value: Schema.Json | undefined,
+) =>
+  Schema.decodeUnknownEffect(schema)(value).pipe(
+    Effect.mapError((cause) => new GitHubDecodeError({ cause })),
+  );
 
 /** View one issue, decoding exactly the selected fields. */
 export const get = Effect.fn("Issue.get")(function* <
   const F extends ReadonlyArray<Field>,
->(
-  issue: number | string,
-  input: ViewOptions & { readonly fields: F },
-  execution?: GhOptions,
-) {
-  const gh = yield* Gh;
+>(issue: number | string, input: ViewOptions & { readonly fields: F }) {
+  const target = yield* resolve(issue, input.repo);
 
-  return yield* gh.json(
-    [
-      "issue",
-      "view",
-      "--json",
-      input.fields.join(","),
-      ...repoArgs(input.repo),
-      "--",
-      String(issue),
-    ],
+  const data = yield* Graphql.query(
+    `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){${graphqlSelection(issueFields, input.fields)}}}}`,
+    { owner: target.owner, name: target.name, number: target.number },
+    Schema.Struct({
+      repository: Schema.Struct({ issue: Schema.Json }),
+    }),
+    onHost(target.hostname),
+  );
+
+  return yield* decodeNodes(
     selection(input.fields),
-    execution,
+    flattenConnections(issueFields, input.fields, data.repository.issue),
   );
 });
 
-/** List issues, decoding exactly the selected fields. Uses gh's default state and limit unless overridden. */
+const stateFilter = {
+  open: ["OPEN"],
+  closed: ["CLOSED"],
+  all: null,
+} as const;
+
+const quoted = (value: string) => `"${value.replace(/["\\]/g, "\\$&")}"`;
+
+/** List issues, decoding exactly the selected fields. Newest first, 30 by default. */
 export const query = Effect.fn("Issue.query")(function* <
   const F extends ReadonlyArray<Field>,
->(input: ListOptions & { readonly fields: F }, execution?: GhOptions) {
-  const args = [
-    "issue",
-    "list",
-    "--json",
-    input.fields.join(","),
-    ...repoArgs(input.repo),
-  ];
+>(input: ListOptions & { readonly fields: F }) {
+  const options = yield* decodeOptions(
+    Schema.Struct({
+      repo: repository,
+      limit: Schema.optionalKey(positiveInteger),
+    }),
+    {
+      repo: input.repo,
+      ...(input.limit !== undefined && { limit: input.limit }),
+    },
+  );
 
-  if (input.state !== undefined) args.push("--state", input.state);
+  const { owner, name, hostname } = splitRepository(options.repo);
+  const host = onHost(hostname);
+  const limit = options.limit ?? 30;
+  const first = Math.min(limit, 100);
+  const state = input.state ?? "open";
+  const selected = graphqlSelection(issueFields, input.fields);
+  const useSearch = input.search !== undefined || input.type !== undefined;
 
-  if (input.limit !== undefined) {
-    const limit = yield* Schema.decodeEffect(positiveInteger)(input.limit).pipe(
-      Effect.mapError((cause) => new InvalidInput({ cause })),
-    );
+  const login =
+    input.assignee === "@me" && !useSearch
+      ? (yield* Graphql.query(
+          "query{viewer{login}}",
+          {},
+          Schema.Struct({ viewer: Schema.Struct({ login: Schema.String }) }),
+          host,
+        )).viewer.login
+      : input.assignee;
 
-    args.push("--limit", String(limit));
-  }
+  const search = [
+    `repo:${owner}/${name}`,
+    "is:issue",
+    "sort:created-desc",
+    ...(state === "all" ? [] : [`is:${state}`]),
+    ...(input.labels ?? []).map((label) => `label:${quoted(label)}`),
+    ...(input.assignee === undefined ? [] : [`assignee:${input.assignee}`]),
+    ...(input.type === undefined ? [] : [`type:${quoted(input.type)}`]),
+    ...(input.search === undefined ? [] : [input.search]),
+  ].join(" ");
 
-  for (const label of input.labels ?? []) args.push("--label", label);
+  const nodes = yield* collectPages(
+    (after) =>
+      useSearch
+        ? Graphql.query(
+            `query($q:String!,$first:Int!,$after:String){search(query:$q,type:ISSUE,first:$first,after:$after){nodes{... on Issue{${selected}}} pageInfo{hasNextPage endCursor}}}`,
+            { q: search, first, after },
+            Schema.Struct({ search: connection(Schema.Json) }),
+            host,
+          ).pipe(Effect.map((data) => data.search))
+        : Graphql.query(
+            `query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[IssueState!],$labels:[String!],$assignee:String){repository(owner:$owner,name:$name){issues(first:$first,after:$after,states:$states,labels:$labels,filterBy:{assignee:$assignee},orderBy:{field:CREATED_AT,direction:DESC}){nodes{${selected}} pageInfo{hasNextPage endCursor}}}}`,
+            {
+              owner,
+              name,
+              first,
+              after,
+              states: stateFilter[state],
+              labels:
+                input.labels === undefined || input.labels.length === 0
+                  ? null
+                  : [...input.labels],
+              assignee: login ?? null,
+            },
+            Schema.Struct({
+              repository: Schema.Struct({ issues: connection(Schema.Json) }),
+            }),
+            host,
+          ).pipe(Effect.map((data) => data.repository.issues)),
+    limit,
+  );
 
-  if (input.assignee !== undefined) args.push("--assignee", input.assignee);
-
-  if (input.search !== undefined) args.push("--search", input.search);
-
-  if (input.type !== undefined) args.push("--type", input.type);
-  const gh = yield* Gh;
-
-  return yield* gh.json(args, Schema.Array(selection(input.fields)), execution);
+  return yield* decodeNodes(
+    Schema.Array(selection(input.fields)),
+    nodes.map((node) => flattenConnections(issueFields, input.fields, node)),
+  );
 });
 
-/** An issue number or URL, as gh's relationship flags take them. */
+const summaryFields = [
+  "number",
+  "title",
+  "url",
+  "state",
+  "updatedAt",
+] as const satisfies ReadonlyArray<Field>;
+
+/** Fetch a bounded list, open and newest first unless overridden. */
+export const list = Effect.fn("Issue.list")(function* (input: ListOptions) {
+  return yield* query({ ...input, fields: summaryFields });
+});
+
+/** An issue number or URL. */
 type IssueReference = number | string;
 
-const repeated = (flag: string, values: ReadonlyArray<IssueReference> = []) =>
-  values.flatMap((value) => [flag, String(value)]);
-
 /**
- * Image or video files to upload, as `<file>` or `<file>#<alt text>`. gh
- * appends them to the body, or points a body reference to the file at the
- * upload. When some fail, the rest are still saved and gh exits non-zero.
+ * Image or video files to upload, as `<file>` or `<file>#<alt text>`. Each
+ * one is uploaded and swapped in for its local path in the text, or added to
+ * the end of it.
  */
 export interface AttachmentInput {
   readonly attachments?: ReadonlyArray<string>;
 }
 
-const attachArgs = (input: AttachmentInput) =>
-  repeated("--attach", input.attachments);
+const identify = Effect.fn("Issue.identify")(function* (
+  target: Pick<ResolvedReference, "repo" | "number">,
+) {
+  return yield* Api.json(
+    repoRequest(target.repo, `issues/${target.number}`, { method: "GET" }),
+    Schema.Struct({ id: Schema.Int, node_id: Schema.String }),
+  );
+});
+
+const addSubIssue = (
+  parent: ResolvedReference,
+  childId: number,
+  replaceParent = false,
+) =>
+  Api.empty(
+    repoRequest(parent.repo, issueRef(parent, "sub_issues"), {
+      method: "POST",
+      body: {
+        sub_issue_id: childId,
+        ...(replaceParent && { replace_parent: true }),
+      },
+    }),
+  );
+
+const removeSubIssue = (parent: ResolvedReference, childId: number) =>
+  Api.empty(
+    repoRequest(parent.repo, issueRef(parent, "sub_issue"), {
+      method: "DELETE",
+      body: { sub_issue_id: childId },
+    }),
+  );
+
+const addBlockedBy = (target: ResolvedReference, blockerId: number) =>
+  Api.empty(
+    repoRequest(target.repo, issueRef(target, "dependencies/blocked_by"), {
+      method: "POST",
+      body: { issue_id: blockerId },
+    }),
+  );
+
+const removeBlockedBy = (target: ResolvedReference, blockerId: number) =>
+  Api.empty(
+    repoRequest(
+      target.repo,
+      issueRef(target, `dependencies/blocked_by/${blockerId}`),
+      { method: "DELETE" },
+    ),
+  );
+
+const resolveAll = (
+  references: ReadonlyArray<IssueReference> | undefined,
+  repo: string,
+) => Effect.forEach(references ?? [], (reference) => resolve(reference, repo));
+
+const idsOf = (targets: ReadonlyArray<ResolvedReference>) =>
+  Effect.forEach(targets, (target) =>
+    identify(target).pipe(Effect.map((found) => ({ target, id: found.id }))),
+  );
 
 /** Input for {@link create}. */
 export interface CreateInput extends AttachmentInput {
@@ -254,36 +379,41 @@ export interface CreateInput extends AttachmentInput {
 }
 
 /** Open an issue and return its URL. */
-export const create = Effect.fn("Issue.create")(function* (
-  input: CreateInput,
-  execution?: GhOptions,
-) {
-  const gh = yield* Gh;
+export const create = Effect.fn("Issue.create")(function* (input: CreateInput) {
+  const parent =
+    input.parent === undefined
+      ? undefined
+      : yield* resolve(input.parent, input.repo);
 
-  const args = [
-    "issue",
-    "create",
-    "--repo",
-    input.repo,
-    "--title",
-    input.title,
-    "--body",
-    input.body,
-  ];
+  const blockedBy = yield* resolveAll(input.blockedBy, input.repo);
+  const blocking = yield* resolveAll(input.blocking, input.repo);
+  const body = yield* attachOne(input.body, input.attachments, input);
 
-  for (const label of input.labels ?? []) args.push("--label", label);
-
-  if (input.type !== undefined) args.push("--type", input.type);
-
-  if (input.parent !== undefined) args.push("--parent", String(input.parent));
-  args.push(
-    ...repeated("--blocked-by", input.blockedBy),
-    ...repeated("--blocking", input.blocking),
-    ...attachArgs(input),
+  const created = yield* Api.json(
+    repoRequest(input.repo, "issues", {
+      method: "POST",
+      body: {
+        title: input.title,
+        body,
+        ...(input.labels !== undefined && { labels: [...input.labels] }),
+        ...(input.type !== undefined && { type: input.type }),
+      },
+    }),
+    RestIssue,
   );
-  const output = yield* gh.execute(args, execution);
 
-  return { url: output.stdout.trim().split("\n").at(-1) ?? "" };
+  if (parent !== undefined) yield* addSubIssue(parent, created.id);
+
+  if (blockedBy.length > 0) {
+    const self = yield* resolve(created.number, input.repo);
+
+    for (const blocker of yield* idsOf(blockedBy))
+      yield* addBlockedBy(self, blocker.id);
+  }
+
+  for (const blocked of blocking) yield* addBlockedBy(blocked, created.id);
+
+  return { url: created.html_url };
 });
 
 /** Input for {@link edit}. */
@@ -306,67 +436,141 @@ export interface EditInput extends AttachmentInput {
   readonly removeBlocking?: ReadonlyArray<IssueReference>;
 }
 
+const ParentIssue = Schema.Struct({
+  id: Schema.Int,
+  number: Schema.Int,
+  repository_url: Schema.String,
+});
+
 /** Change an issue's title, body, labels, type or relationships. */
 export const edit = Effect.fn("Issue.edit")(function* (
   issue: number | string,
   input: EditInput,
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
-  const args = ["issue", "edit", "--repo", input.repo];
+  const target = yield* resolve(issue, input.repo);
 
-  if (input.title !== undefined) args.push("--title", input.title);
+  const body =
+    input.body === undefined
+      ? undefined
+      : yield* attachOne(input.body, input.attachments, target);
 
-  if (input.body !== undefined) args.push("--body", input.body);
+  const type = input.removeType ? null : input.type;
 
-  for (const label of input.addLabels ?? []) args.push("--add-label", label);
+  if (input.title !== undefined || body !== undefined || type !== undefined)
+    yield* Api.empty(
+      repoRequest(target.repo, issueRef(target), {
+        method: "PATCH",
+        body: {
+          ...(input.title !== undefined && { title: input.title }),
+          ...(body !== undefined && { body }),
+          ...(type !== undefined && { type }),
+        },
+      }),
+    );
+
+  if (input.addLabels !== undefined && input.addLabels.length > 0)
+    yield* Api.empty(
+      repoRequest(target.repo, issueRef(target, "labels"), {
+        method: "POST",
+        body: { labels: [...input.addLabels] },
+      }),
+    );
 
   for (const label of input.removeLabels ?? [])
-    args.push("--remove-label", label);
+    yield* Api.empty(
+      repoRequest(
+        target.repo,
+        issueRef(target, `labels/${encodeURIComponent(label)}`),
+        { method: "DELETE" },
+      ),
+    );
 
-  if (input.type !== undefined) args.push("--type", input.type);
+  const relationships =
+    [
+      input.parent,
+      input.addSubIssues,
+      input.removeSubIssues,
+      input.addBlockedBy,
+      input.removeBlockedBy,
+      input.addBlocking,
+      input.removeBlocking,
+    ].some((value) => value !== undefined) || input.removeParent === true;
 
-  if (input.removeType) args.push("--remove-type");
+  if (!relationships) return;
 
-  if (input.parent !== undefined) args.push("--parent", String(input.parent));
+  const self = (yield* identify(target)).id;
 
-  if (input.removeParent) args.push("--remove-parent");
-  args.push(
-    ...repeated("--add-sub-issue", input.addSubIssues),
-    ...repeated("--remove-sub-issue", input.removeSubIssues),
-    ...repeated("--add-blocked-by", input.addBlockedBy),
-    ...repeated("--remove-blocked-by", input.removeBlockedBy),
-    ...repeated("--add-blocking", input.addBlocking),
-    ...repeated("--remove-blocking", input.removeBlocking),
-    ...attachArgs(input),
-    "--",
-    String(issue),
-  );
-  yield* gh.execute(args, execution);
+  if (input.parent !== undefined)
+    yield* addSubIssue(yield* resolve(input.parent, input.repo), self, true);
+
+  if (input.removeParent) {
+    const current = yield* Api.json(
+      repoRequest(target.repo, issueRef(target, "parent"), { method: "GET" }),
+      ParentIssue,
+    );
+
+    const { hostname } = splitRepository(target.repo);
+    const [owner = "", name = ""] = current.repository_url.split("/").slice(-2);
+
+    yield* removeSubIssue(
+      {
+        owner,
+        name,
+        number: current.number,
+        repo:
+          hostname === undefined
+            ? `${owner}/${name}`
+            : `${hostname}/${owner}/${name}`,
+        ...(hostname !== undefined && { hostname }),
+      },
+      self,
+    );
+  }
+
+  for (const child of yield* idsOf(
+    yield* resolveAll(input.addSubIssues, input.repo),
+  ))
+    yield* addSubIssue(target, child.id);
+
+  for (const child of yield* idsOf(
+    yield* resolveAll(input.removeSubIssues, input.repo),
+  ))
+    yield* removeSubIssue(target, child.id);
+
+  for (const blocker of yield* idsOf(
+    yield* resolveAll(input.addBlockedBy, input.repo),
+  ))
+    yield* addBlockedBy(target, blocker.id);
+
+  for (const blocker of yield* idsOf(
+    yield* resolveAll(input.removeBlockedBy, input.repo),
+  ))
+    yield* removeBlockedBy(target, blocker.id);
+
+  for (const blocked of yield* resolveAll(input.addBlocking, input.repo))
+    yield* addBlockedBy(blocked, self);
+
+  for (const blocked of yield* resolveAll(input.removeBlocking, input.repo))
+    yield* removeBlockedBy(blocked, self);
 });
+
+const postComment = (target: ResolvedReference, body: string) =>
+  Api.empty(
+    repoRequest(target.repo, issueRef(target, "comments"), {
+      method: "POST",
+      body: { body },
+    }),
+  );
 
 /** Add a comment to an issue. */
 export const comment = Effect.fn("Issue.comment")(function* (
   issue: number | string,
   input: AttachmentInput & { readonly repo: string; readonly body: string },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
+  const target = yield* resolve(issue, input.repo);
+  const body = yield* attachOne(input.body, input.attachments, target);
 
-  yield* gh.execute(
-    [
-      "issue",
-      "comment",
-      "--repo",
-      input.repo,
-      "--body",
-      input.body,
-      ...attachArgs(input),
-      "--",
-      String(issue),
-    ],
-    execution,
-  );
+  yield* postComment(target, body);
 });
 
 /** Input for {@link close}. */
@@ -379,47 +583,68 @@ export interface CloseInput {
   readonly duplicateOf?: IssueReference;
 }
 
-const commentArgs = (comment: string | undefined) =>
-  comment === undefined ? [] : ["--comment", comment];
-
 /** Close an issue, optionally with a comment, a reason or the issue it duplicates. */
 export const close = Effect.fn("Issue.close")(function* (
   issue: number | string,
   input: CloseInput,
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
-  const args = ["issue", "close", "--repo", input.repo];
+  const target = yield* resolve(issue, input.repo);
 
-  args.push(...commentArgs(input.comment));
+  const duplicate =
+    input.duplicateOf === undefined
+      ? undefined
+      : yield* identify(yield* resolve(input.duplicateOf, input.repo));
 
-  if (input.reason !== undefined) args.push("--reason", input.reason);
+  if (input.comment !== undefined) yield* postComment(target, input.comment);
 
-  if (input.duplicateOf !== undefined)
-    args.push("--duplicate-of", String(input.duplicateOf));
-  args.push("--", String(issue));
-  yield* gh.execute(args, execution);
+  const reason =
+    duplicate === undefined
+      ? input.reason === "not planned"
+        ? "not_planned"
+        : input.reason
+      : "duplicate";
+
+  yield* Api.empty(
+    repoRequest(target.repo, issueRef(target), {
+      method: "PATCH",
+      body: {
+        state: "closed",
+        ...(reason !== undefined && { state_reason: reason }),
+        ...(duplicate !== undefined && { duplicate_issue_id: duplicate.id }),
+      },
+    }),
+  );
 });
 
 /** Reopen an issue, optionally with a comment. */
 export const reopen = Effect.fn("Issue.reopen")(function* (
   issue: number | string,
   input: { readonly repo: string; readonly comment?: string },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
+  const target = yield* resolve(issue, input.repo);
 
-  yield* gh.execute(
-    [
-      "issue",
-      "reopen",
-      "--repo",
-      input.repo,
-      ...commentArgs(input.comment),
-      "--",
-      String(issue),
-    ],
-    execution,
+  if (input.comment !== undefined) yield* postComment(target, input.comment);
+
+  yield* Api.empty(
+    repoRequest(target.repo, issueRef(target), {
+      method: "PATCH",
+      body: { state: "open" },
+    }),
+  );
+});
+
+const mutate = Effect.fn("Issue.mutate")(function* (
+  mutation: string,
+  target: ResolvedReference,
+  variables: Graphql.Variables = {},
+) {
+  const { node_id } = yield* identify(target);
+
+  return yield* Graphql.query(
+    mutation,
+    { id: node_id, ...variables },
+    Schema.UndefinedOr(Schema.Json),
+    onHost(target.hostname),
   );
 });
 
@@ -427,38 +652,37 @@ export const reopen = Effect.fn("Issue.reopen")(function* (
 export const remove = Effect.fn("Issue.remove")(function* (
   issue: number | string,
   input: { readonly repo: string },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
-
-  yield* gh.execute(
-    ["issue", "delete", "--repo", input.repo, "--yes", "--", String(issue)],
-    execution,
+  yield* mutate(
+    "mutation($id:ID!){deleteIssue(input:{issueId:$id}){clientMutationId}}",
+    yield* resolve(issue, input.repo),
   );
 });
 
 /** Why a conversation is locked. */
 export type LockReason = "off_topic" | "resolved" | "spam" | "too_heated";
 
+const lockReasons = {
+  off_topic: "off-topic",
+  resolved: "resolved",
+  spam: "spam",
+  too_heated: "too heated",
+} as const satisfies Record<LockReason, string>;
+
 /** Lock an issue's conversation, optionally with a reason. */
 export const lock = Effect.fn("Issue.lock")(function* (
   issue: number | string,
   input: { readonly repo: string; readonly reason?: LockReason },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
+  const target = yield* resolve(issue, input.repo);
 
-  yield* gh.execute(
-    [
-      "issue",
-      "lock",
-      "--repo",
-      input.repo,
-      ...(input.reason === undefined ? [] : ["--reason", input.reason]),
-      "--",
-      String(issue),
-    ],
-    execution,
+  yield* Api.empty(
+    repoRequest(target.repo, issueRef(target, "lock"), {
+      method: "PUT",
+      ...(input.reason !== undefined && {
+        body: { lock_reason: lockReasons[input.reason] },
+      }),
+    }),
   );
 });
 
@@ -466,13 +690,11 @@ export const lock = Effect.fn("Issue.lock")(function* (
 export const unlock = Effect.fn("Issue.unlock")(function* (
   issue: number | string,
   input: { readonly repo: string },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
+  const target = yield* resolve(issue, input.repo);
 
-  yield* gh.execute(
-    ["issue", "unlock", "--repo", input.repo, "--", String(issue)],
-    execution,
+  yield* Api.empty(
+    repoRequest(target.repo, issueRef(target, "lock"), { method: "DELETE" }),
   );
 });
 
@@ -480,13 +702,10 @@ export const unlock = Effect.fn("Issue.unlock")(function* (
 export const pin = Effect.fn("Issue.pin")(function* (
   issue: number | string,
   input: { readonly repo: string },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
-
-  yield* gh.execute(
-    ["issue", "pin", "--repo", input.repo, "--", String(issue)],
-    execution,
+  yield* mutate(
+    "mutation($id:ID!){pinIssue(input:{issueId:$id}){clientMutationId}}",
+    yield* resolve(issue, input.repo),
   );
 });
 
@@ -494,13 +713,10 @@ export const pin = Effect.fn("Issue.pin")(function* (
 export const unpin = Effect.fn("Issue.unpin")(function* (
   issue: number | string,
   input: { readonly repo: string },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
-
-  yield* gh.execute(
-    ["issue", "unpin", "--repo", input.repo, "--", String(issue)],
-    execution,
+  yield* mutate(
+    "mutation($id:ID!){unpinIssue(input:{issueId:$id}){clientMutationId}}",
+    yield* resolve(issue, input.repo),
   );
 });
 
@@ -512,24 +728,37 @@ export const transfer = Effect.fn("Issue.transfer")(function* (
     /** `[HOST/]OWNER/REPO` or its URL. */
     readonly destination: string;
   },
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
+  const target = yield* resolve(issue, input.repo);
 
-  const output = yield* gh.execute(
-    [
-      "issue",
-      "transfer",
-      "--repo",
-      input.repo,
-      "--",
-      String(issue),
-      input.destination,
-    ],
-    execution,
+  const destination = yield* decodeOptions(
+    repository,
+    input.destination
+      .replace(/^https?:\/\/(?:github\.com\/)?/, "")
+      .replace(/\/+$/, ""),
   );
 
-  return { url: output.stdout.trim().split("\n").at(-1) ?? "" };
+  const { node_id } = yield* Api.json(
+    repoRequest(destination, "", { method: "GET" }),
+    Schema.Struct({ node_id: Schema.String }),
+  );
+
+  const data = yield* mutate(
+    "mutation($id:ID!,$repo:ID!){transferIssue(input:{issueId:$id,repositoryId:$repo}){issue{url}}}",
+    target,
+    { repo: node_id },
+  );
+
+  const result = yield* decodeNodes(
+    Schema.Struct({
+      transferIssue: Schema.Struct({
+        issue: Schema.Struct({ url: Schema.String }),
+      }),
+    }),
+    data,
+  );
+
+  return { url: result.transferIssue.issue.url };
 });
 
 /** A branch linked to an issue. */
@@ -542,70 +771,131 @@ export interface LinkedBranch {
 export const linkedBranches = Effect.fn("Issue.linkedBranches")(function* (
   issue: number | string,
   options: ViewOptions = {},
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
+  const target = yield* resolve(issue, options.repo);
 
-  const output = yield* gh.execute(
-    [
-      "issue",
-      "develop",
-      "--list",
-      ...repoArgs(options.repo),
-      "--",
-      String(issue),
-    ],
-    execution,
+  const data = yield* Graphql.query(
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){linkedBranches(first:100){nodes{ref{name repository{url}}}}}}}",
+    { owner: target.owner, name: target.name, number: target.number },
+    Schema.Struct({
+      repository: Schema.Struct({
+        issue: Schema.Struct({
+          linkedBranches: Schema.Struct({
+            nodes: Schema.Array(
+              Schema.NullOr(
+                Schema.Struct({
+                  ref: Schema.NullOr(
+                    Schema.Struct({
+                      name: Schema.String,
+                      repository: Schema.Struct({ url: Schema.String }),
+                    }),
+                  ),
+                }),
+              ),
+            ),
+          }),
+        }),
+      }),
+    }),
+    onHost(target.hostname),
   );
 
-  return output.stdout
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line): LinkedBranch => {
-      const [name = "", url = ""] = line.split("\t");
-
-      return { name, url };
-    });
+  return data.repository.issue.linkedBranches.nodes.flatMap(
+    (node): ReadonlyArray<LinkedBranch> =>
+      node?.ref == null
+        ? []
+        : [
+            {
+              name: node.ref.name,
+              url: `${node.ref.repository.url}/tree/${node.ref.name}`,
+            },
+          ],
+  );
 });
 
 /** Input for {@link develop}. */
 export interface DevelopInput {
   readonly repo?: string;
-  /** Remote branch to create the new branch from. */
+  /** Remote branch to create the new branch from; the repository's default otherwise. */
   readonly base?: string;
-  /** Name of the new branch. */
+  /** Name of the new branch; the issue number and a slug of its title otherwise. */
   readonly name?: string;
   /** Repository to create the branch in, when not the issue's. */
   readonly branchRepo?: string;
-  /** Check the branch out in the working directory after creating it. */
-  readonly checkout?: boolean;
-  /** Check the branch out into a worktree at this path; needs `checkout`. */
-  readonly worktree?: string;
 }
+
+const slug = (title: string) =>
+  title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/, "");
+
+const Tip = Schema.optionalKey(
+  Schema.NullOr(
+    Schema.Struct({
+      target: Schema.NullOr(Schema.Struct({ oid: Schema.String })),
+    }),
+  ),
+);
 
 /** Create a branch linked to an issue, and return its URL. */
 export const develop = Effect.fn("Issue.develop")(function* (
   issue: number | string,
   input: DevelopInput = {},
-  execution?: GhOptions,
 ) {
-  const gh = yield* Gh;
-  const args = ["issue", "develop", ...repoArgs(input.repo)];
+  const target = yield* resolve(issue, input.repo);
+  const branchRepo = input.branchRepo ?? target.repo;
+  const branch = splitRepository(branchRepo);
 
-  if (input.base !== undefined) args.push("--base", input.base);
+  const data = yield* Graphql.query(
+    `query($owner:String!,$name:String!,$number:Int!,$branchOwner:String!,$branchName:String!${input.base === undefined ? "" : ",$ref:String!"}){repository(owner:$owner,name:$name){issue(number:$number){id title}} branch:repository(owner:$branchOwner,name:$branchName){id url ${input.base === undefined ? "defaultBranchRef{target{oid}}" : "ref(qualifiedName:$ref){target{oid}}"}}}`,
+    {
+      owner: target.owner,
+      name: target.name,
+      number: target.number,
+      branchOwner: branch.owner,
+      branchName: branch.name,
+      ...(input.base !== undefined && { ref: `refs/heads/${input.base}` }),
+    },
+    Schema.Struct({
+      repository: Schema.Struct({
+        issue: Schema.Struct({ id: Schema.String, title: Schema.String }),
+      }),
+      branch: Schema.Struct({
+        id: Schema.String,
+        url: Schema.String,
+        ref: Tip,
+        defaultBranchRef: Tip,
+      }),
+    }),
+    onHost(target.hostname),
+  );
 
-  if (input.name !== undefined) args.push("--name", input.name);
+  const oid = (data.branch.ref ?? data.branch.defaultBranchRef)?.target?.oid;
 
-  if (input.branchRepo !== undefined)
-    args.push("--branch-repo", input.branchRepo);
+  if (oid === undefined)
+    return yield* new GitHubInvalidOptionsError({
+      cause: new Error(`No base branch found in ${branchRepo}`),
+    });
 
-  if (input.checkout) args.push("--checkout");
+  const name =
+    input.name ?? `${target.number}-${slug(data.repository.issue.title)}`;
 
-  if (input.worktree !== undefined) args.push("--worktree", input.worktree);
-  args.push("--", String(issue));
-  const output = yield* gh.execute(args, execution);
+  yield* Graphql.query(
+    "mutation($issue:ID!,$oid:GitObjectID!,$name:String!,$repo:ID!){createLinkedBranch(input:{issueId:$issue,oid:$oid,name:$name,repositoryId:$repo}){clientMutationId}}",
+    {
+      issue: data.repository.issue.id,
+      oid,
+      name,
+      repo: data.branch.id,
+    },
+    Schema.Unknown,
+    onHost(target.hostname),
+  );
 
-  return { url: output.stdout.trim().split("\n")[0] ?? "" };
+  return { url: `${data.branch.url}/tree/${name}` };
 });
 
 /** An issue in {@link status}. */
@@ -625,22 +915,41 @@ export const Status = Schema.Struct({
 
 export interface Status extends Schema.Schema.Type<typeof Status> {}
 
-/** Open issues the current user created, is assigned or is mentioned in. */
-export const status = Effect.fn("Issue.status")(function* (
-  options: ViewOptions = {},
-  execution?: GhOptions,
-) {
-  const gh = yield* Gh;
+const statusFields = [
+  ...summaryFields,
+  "labels",
+] as const satisfies ReadonlyArray<Field>;
 
-  return yield* gh.json(
-    [
-      "issue",
-      "status",
-      "--json",
-      Object.keys(StatusIssue.fields).join(","),
-      ...repoArgs(options.repo),
-    ],
-    Status,
-    execution,
+/** Open issues the current user created, is assigned or is mentioned in. */
+export const status = Effect.fn("Issue.status")(function* (options: {
+  readonly repo: string;
+}) {
+  const { repo } = yield* decodeOptions(
+    Schema.Struct({ repo: repository }),
+    options,
   );
+
+  const { owner, name, hostname } = splitRepository(repo);
+  const selected = graphqlSelection(issueFields, statusFields);
+
+  const group = (alias: string, qualifier: string) =>
+    `${alias}:search(query:"repo:${owner}/${name} is:issue is:open ${qualifier}:@me sort:updated-desc",type:ISSUE,first:100){nodes{... on Issue{${selected}}}}`;
+
+  const Nodes = Schema.Struct({ nodes: Schema.Array(Schema.Json) });
+
+  const data = yield* Graphql.query(
+    `query{${group("createdBy", "author")} ${group("assigned", "assignee")} ${group("mentioned", "mentions")}}`,
+    {},
+    Schema.Struct({ createdBy: Nodes, assigned: Nodes, mentioned: Nodes }),
+    onHost(hostname),
+  );
+
+  const flatten = (nodes: ReadonlyArray<Schema.Json>) =>
+    nodes.map((node) => flattenConnections(issueFields, statusFields, node));
+
+  return yield* decodeNodes(Status, {
+    createdBy: flatten(data.createdBy.nodes),
+    assigned: flatten(data.assigned.nodes),
+    mentioned: flatten(data.mentioned.nodes),
+  });
 });

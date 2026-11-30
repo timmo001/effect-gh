@@ -1,51 +1,99 @@
-import { Effect } from "effect";
-import { Gh, type GhOptions } from "./gh.js";
+import { Effect, Schema } from "effect";
+import * as Api from "./api.js";
+import type { GitHubError } from "./errors.js";
+import type { GitHub } from "./http.js";
 
-/** Input for {@link add}: a public key file, or the key text sent on stdin. */
-export type AddInput = (
-  { readonly keyFile: string } | { readonly key: string }
-) & {
+/** Input for {@link add}: the public key text. */
+export interface AddInput {
+  readonly key: string;
   readonly title?: string;
   /** Use the key for `authentication` (the default) or commit `signing`. */
   readonly type?: "authentication" | "signing";
-};
+}
+
+const endpoints = {
+  authentication: "user/keys",
+  signing: "user/ssh_signing_keys",
+} as const;
 
 /** Add an SSH key to your account. */
 export const add = Effect.fn("SshKey.add")(function* (
   input: AddInput,
-  options?: Omit<GhOptions, "stdin">,
-) {
-  const gh = yield* Gh;
-  const args = ["ssh-key", "add"];
-
-  if (input.title !== undefined) args.push("--title", input.title);
-
-  if (input.type !== undefined) args.push("--type", input.type);
-
-  if ("keyFile" in input) {
-    args.push("--", input.keyFile);
-    yield* gh.execute(args, options);
-
-    return;
-  }
-
-  args.push("-");
-  yield* gh.execute(args, { ...options, stdin: input.key });
+): Effect.fn.Return<void, GitHubError, GitHub> {
+  yield* Api.empty({
+    endpoint: endpoints[input.type ?? "authentication"],
+    method: "POST",
+    body: {
+      key: input.key,
+      ...(input.title !== undefined && { title: input.title }),
+    },
+  });
 });
 
-/** Delete an SSH key by ID without prompting. */
+/** Delete an SSH key by ID, whether it authenticates or signs. */
 export const remove = Effect.fn("SshKey.remove")(function* (
   id: string,
-  options?: GhOptions,
-) {
-  const gh = yield* Gh;
+): Effect.fn.Return<void, GitHubError, GitHub> {
+  const key = encodeURIComponent(id);
 
-  yield* gh.execute(["ssh-key", "delete", "--yes", "--", id], options);
+  yield* Api.empty({
+    endpoint: `${endpoints.authentication}/${key}`,
+    method: "DELETE",
+  }).pipe(
+    Effect.catchTag("GitHubHttpError", (error) =>
+      error.status === 404
+        ? Api.empty({
+            endpoint: `${endpoints.signing}/${key}`,
+            method: "DELETE",
+          })
+        : Effect.fail(error),
+    ),
+  );
 });
 
-/** Your SSH keys as gh prints them. gh has no JSON output for this and its table's columns are not a stable format. */
-export const list = Effect.fn("SshKey.list")(function* (options?: GhOptions) {
-  const gh = yield* Gh;
+/** An SSH key on your account. */
+export const SshKey = Schema.Struct({
+  id: Schema.Int,
+  key: Schema.String,
+  title: Schema.String,
+  type: Schema.Literals(["authentication", "signing"]),
+  createdAt: Schema.String,
+});
 
-  return (yield* gh.execute(["ssh-key", "list"], options)).stdout;
+export interface SshKey extends Schema.Schema.Type<typeof SshKey> {}
+
+const RestSshKey = Schema.Struct({
+  id: Schema.Int,
+  key: Schema.String,
+  title: Schema.String,
+  created_at: Schema.optionalKey(Schema.String),
+});
+
+const listType = Effect.fn("SshKey.listType")(function* (
+  type: SshKey["type"],
+): Effect.fn.Return<ReadonlyArray<SshKey>, GitHubError, GitHub> {
+  const pages = yield* Api.pages(
+    { endpoint: endpoints[type], method: "GET", query: { per_page: 100 } },
+    Schema.Array(RestSshKey),
+  );
+
+  return pages.flat().map((key) => ({
+    id: key.id,
+    key: key.key,
+    title: key.title,
+    type,
+    createdAt: key.created_at ?? "",
+  }));
+});
+
+/** Your SSH keys, authentication keys first, then signing keys. */
+export const list = Effect.fn("SshKey.list")(function* (): Effect.fn.Return<
+  ReadonlyArray<SshKey>,
+  GitHubError,
+  GitHub
+> {
+  return [
+    ...(yield* listType("authentication")),
+    ...(yield* listType("signing")),
+  ];
 });

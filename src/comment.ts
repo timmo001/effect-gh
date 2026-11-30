@@ -1,13 +1,12 @@
 import { Effect, Schema } from "effect";
 import * as Api from "./api.js";
-import type { GhOptions } from "./gh.js";
 import {
   Author,
   decodeOptions,
   positiveInteger,
+  repoPages,
+  repoRequest,
   repository,
-  restRequest,
-  splitRepository,
 } from "./internal.js";
 
 /** A pull request or issue conversation comment, or a review comment. */
@@ -52,23 +51,11 @@ const listOptions = Schema.Struct({
 export interface ListOptions extends Schema.Schema.Type<typeof listOptions> {}
 
 /** Every conversation comment on a pull request or issue, oldest first. Excludes review comments. */
-export const list = Effect.fn("Comment.list")(function* (
-  input: ListOptions,
-  options?: Omit<GhOptions, "stdin">,
-) {
+export const list = Effect.fn("Comment.list")(function* (input: ListOptions) {
   const query = yield* decodeOptions(listOptions, input);
-  const { owner, name, hostname } = splitRepository(query.repo);
-
-  const request: Api.PageRequest = {
-    endpoint: `repos/${owner}/${name}/issues/${query.number}/comments`,
-    method: "GET",
-    query: { per_page: 100 },
-  };
-
-  const hosted = hostname === undefined ? request : { ...request, hostname };
 
   const pages = yield* Api.pages(
-    options === undefined ? hosted : { ...hosted, options },
+    repoPages(query.repo, `issues/${query.number}/comments`),
     Schema.Array(RestComment),
   );
 
@@ -97,43 +84,30 @@ export interface EditOptions extends Schema.Schema.Type<typeof editOptions> {}
 const commentRequest = (
   query: TargetOptions,
   method: "PATCH" | "DELETE",
-  options: Omit<GhOptions, "stdin"> | undefined,
   body?: string,
 ) => {
-  const { owner, name, hostname } = splitRepository(query.repo);
   const scope = query.kind === "review" ? "pulls" : "issues";
-  const endpoint = `repos/${owner}/${name}/${scope}/comments/${query.id}`;
 
-  return restRequest(
-    body === undefined
-      ? { endpoint, method }
-      : { endpoint, method, body: { body } },
-    hostname,
-    options,
-  );
+  return repoRequest(query.repo, `${scope}/comments/${query.id}`, {
+    method,
+    ...(body !== undefined && { body: { body } }),
+  });
 };
 
 /** Replace a comment's body and return the updated comment. Never retries. */
-export const edit = Effect.fn("Comment.edit")(function* (
-  input: EditOptions,
-  options?: Omit<GhOptions, "stdin">,
-) {
+export const edit = Effect.fn("Comment.edit")(function* (input: EditOptions) {
   const query = yield* decodeOptions(editOptions, input);
 
   return fromRest(
-    yield* Api.json(
-      commentRequest(query, "PATCH", options, query.body),
-      RestComment,
-    ),
+    yield* Api.json(commentRequest(query, "PATCH", query.body), RestComment),
   );
 });
 
 /** Delete a comment. Never retries. */
 export const remove = Effect.fn("Comment.remove")(function* (
   input: TargetOptions,
-  options?: Omit<GhOptions, "stdin">,
 ) {
   const query = yield* decodeOptions(targetOptions, input);
 
-  yield* Api.empty(commentRequest(query, "DELETE", options));
+  yield* Api.empty(commentRequest(query, "DELETE"));
 });

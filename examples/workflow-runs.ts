@@ -44,7 +44,6 @@ export const listBranchRuns = Effect.fn("WorkflowRuns.listBranchRuns")(
       {
         endpoint: `repos/${repo}/actions/runs`,
         method: "GET",
-        hostname: "github.com",
         query: { branch, head_sha: sha, per_page: 100 },
       },
       RunPage,
@@ -66,7 +65,6 @@ export const listAttemptJobs = Effect.fn("WorkflowRuns.listAttemptJobs")(
       {
         endpoint: `repos/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`,
         method: "GET",
-        hostname: "github.com",
         query: { per_page: 100 },
       },
       Schema.Struct({ jobs: Schema.Array(Job) }),
@@ -81,7 +79,7 @@ export const failedLogs = Effect.fn("WorkflowRuns.failedLogs")(function* (
   run: Run,
 ) {
   return yield* Workflow.logs({
-    repo: `github.com/${repo}`,
+    repo,
     runId: run.id,
     attempt: run.run_attempt,
     failedOnly: true,

@@ -1,19 +1,20 @@
 import { expect, test } from "bun:test";
-import { Deferred, Effect, Fiber, Layer, Stream } from "effect";
-import { TestClock } from "effect/testing";
-import { ChildProcessSpawner } from "effect/process";
-import {
-  GhCommandError,
-  GhDecodeError,
-  GhInvalidOptionsError,
-  GhTimeoutError,
-} from "../src/errors.js";
-import { GhChunk, layer } from "../src/gh.js";
+import { Stream } from "effect";
+import { GitHubHttpError } from "../src/errors.js";
 import * as Workflow from "../src/workflow.js";
-import { fakeSpawner, textStream } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
-const fields =
-  "databaseId,attempt,headBranch,headSha,status,conclusion,url,workflowName,name,event";
+const rest = {
+  id: 123,
+  run_attempt: 2,
+  head_branch: "main",
+  head_sha: "abc123",
+  status: "in_progress",
+  conclusion: null,
+  html_url: "https://github.com/owner/repo/actions/runs/123",
+  name: "Build",
+  event: "push",
+};
 
 const run = {
   databaseId: 123,
@@ -21,420 +22,274 @@ const run = {
   headBranch: "main",
   headSha: "abc123",
   status: "in_progress",
-  conclusion: "",
+  conclusion: null,
   url: "https://github.com/owner/repo/actions/runs/123",
   workflowName: "Build",
   name: "Build",
   event: "push",
 };
 
-test("list is lazy and sends bounded branch and commit filters literally", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify([run])),
-      });
+test("list sends bounded filters as query parameters", async () => {
+  const fake = scriptedHttp([{ body: { workflow_runs: [rest] } }]);
 
-      const request = Workflow.list({
-        repo: "github.example/owner/repo",
-        branch: "feature/$(literal)",
+  expect(
+    await fake.run(
+      Workflow.list({
+        repo: "owner/repo",
+        branch: "feature/x",
         commit: "abc123",
         workflow: "build.yml",
         status: "in_progress",
         limit: 5,
-      });
-
-      expect(fake.commands).toHaveLength(0);
-      expect(
-        yield* request.pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        ),
-      ).toEqual([run]);
-      expect(fake.commands[0]).toMatchObject({
-        args: [
-          "run",
-          "list",
-          "--repo",
-          "github.example/owner/repo",
-          "--limit",
-          "5",
-          "--json",
-          fields,
-          "--branch",
-          "feature/$(literal)",
-          "--commit",
-          "abc123",
-          "--workflow",
-          "build.yml",
-          "--status",
-          "in_progress",
-        ],
-      });
-    }),
+      }),
+    ),
+  ).toEqual([run]);
+  expect(fake.requests[0]?.path).toBe(
+    "repos/owner/repo/actions/workflows/build.yml/runs?per_page=5&branch=feature%2Fx&head_sha=abc123&status=in_progress",
   );
 });
 
 test("list defaults to twenty runs and accepts empty results", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({ stdout: textStream("[]") });
-      expect(
-        yield* Workflow.list({ repo: "owner/repo" }).pipe(
-          Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        ),
-      ).toEqual([]);
-      expect(fake.commands[0]).toMatchObject({
-        args: [
-          "run",
-          "list",
-          "--repo",
-          "owner/repo",
-          "--limit",
-          "20",
-          "--json",
-          fields,
-        ],
-      });
-    }),
+  const fake = scriptedHttp([{ body: { workflow_runs: [] } }]);
+
+  expect(await fake.run(Workflow.list({ repo: "owner/repo" }))).toEqual([]);
+  expect(fake.requests[0]?.path).toBe(
+    "repos/owner/repo/actions/runs?per_page=20",
   );
 });
 
-test("view decodes nullable fields and selects an explicit attempt", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const nullable = {
-        ...run,
-        headBranch: null,
-        conclusion: null,
-        workflowName: null,
-      };
+test("view selects an explicit attempt", async () => {
+  const fake = scriptedHttp([{ body: { ...rest, head_branch: null } }]);
 
-      const fake = yield* fakeSpawner({
-        stdout: textStream(JSON.stringify(nullable)),
-      });
-
-      expect(
-        yield* Workflow.view({
-          repo: "owner/repo",
-          runId: 123,
-          attempt: 2,
-        }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-      ).toEqual(nullable);
-      expect(fake.commands[0]).toMatchObject({
-        args: [
-          "run",
-          "view",
-          "123",
-          "--repo",
-          "owner/repo",
-          "--json",
-          fields,
-          "--attempt",
-          "2",
-        ],
-      });
-    }),
+  expect(
+    await fake.run(
+      Workflow.view({ repo: "owner/repo", runId: 123, attempt: 2 }),
+    ),
+  ).toEqual({ ...run, headBranch: null });
+  expect(fake.requests[0]?.path).toBe(
+    "repos/owner/repo/actions/runs/123/attempts/2",
   );
 });
 
-test.each([false, true])(
-  "logs preserve attempt and job selection with failedOnly=%s",
-  async (failedOnly) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const fake = yield* fakeSpawner({
-          stdout: textStream("build\tstep\tfailed\n"),
-          stderr: textStream("diagnostic"),
-        });
+test("jobs maps jobs and steps", async () => {
+  const fake = scriptedHttp([
+    {
+      body: {
+        jobs: [
+          {
+            id: 7,
+            name: "build",
+            status: "completed",
+            conclusion: "failure",
+            html_url: "https://github.com/owner/repo/runs/7",
+            steps: [
+              {
+                name: "test",
+                status: "completed",
+                conclusion: "failure",
+                number: 1,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ]);
 
-        expect(
-          yield* Workflow.logs({
-            repo: "owner/repo",
-            runId: 123,
-            attempt: 2,
-            failedOnly,
-            job: 456,
-          }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer)))),
-        ).toBe("build\tstep\tfailed\n");
-        expect(fake.commands[0]).toMatchObject({
-          args: [
-            "run",
-            "view",
-            "123",
-            "--repo",
-            "owner/repo",
-            failedOnly ? "--log-failed" : "--log",
-            "--attempt",
-            "2",
-            "--job",
-            "456",
-          ],
-        });
+  expect(
+    await fake.run(Workflow.jobs({ repo: "owner/repo", runId: 123 })),
+  ).toEqual([
+    {
+      databaseId: 7,
+      name: "build",
+      status: "completed",
+      conclusion: "failure",
+      url: "https://github.com/owner/repo/runs/7",
+      steps: [
+        { name: "test", status: "completed", conclusion: "failure", number: 1 },
+      ],
+    },
+  ]);
+  expect(fake.requests[0]?.path).toBe(
+    "repos/owner/repo/actions/runs/123/jobs?per_page=100&filter=latest",
+  );
+});
+
+test("logs reads one job, or each failed job prefixed with its name", async () => {
+  const fake = scriptedHttp([
+    { body: "one\n" },
+    {
+      body: {
+        jobs: [
+          {
+            id: 7,
+            name: "build",
+            status: "completed",
+            conclusion: "failure",
+            html_url: null,
+          },
+          {
+            id: 8,
+            name: "lint",
+            status: "completed",
+            conclusion: "success",
+            html_url: null,
+          },
+        ],
+      },
+    },
+    { body: "a\nb\n" },
+  ]);
+
+  expect(
+    await fake.run(Workflow.logs({ repo: "owner/repo", runId: 123, job: 7 })),
+  ).toBe("one\n");
+  expect(
+    await fake.run(
+      Workflow.logs({ repo: "owner/repo", runId: 123, failedOnly: true }),
+    ),
+  ).toBe("build\ta\nbuild\tb\n");
+  expect(fake.requests[2]?.path).toBe("repos/owner/repo/actions/jobs/7/logs");
+});
+
+test("logs prefixes every line, keeps inner blank lines and reads the chosen attempt", async () => {
+  const job = (
+    id: number,
+    name: string,
+    conclusion: string,
+    steps: ReadonlyArray<Record<string, string | number>> = [],
+  ) => ({
+    id,
+    name,
+    status: "completed",
+    conclusion,
+    html_url: null,
+    steps,
+  });
+
+  const fake = scriptedHttp([
+    {
+      body: {
+        jobs: [
+          job(1, "build", "success"),
+          job(2, "test", "success", [
+            {
+              name: "run",
+              status: "completed",
+              conclusion: "failure",
+              number: 1,
+            },
+          ]),
+          job(3, "lint", "failure"),
+        ],
+      },
+    },
+    { body: "first\n\nlast\n" },
+    { body: "only\n" },
+  ]);
+
+  expect(
+    await fake.run(
+      Workflow.logs({
+        repo: "owner/repo",
+        runId: 123,
+        attempt: 2,
+        failedOnly: true,
       }),
-    );
-  },
-);
+    ),
+  ).toBe("test\tfirst\ntest\t\ntest\tlast\nlint\tonly\n");
 
-test.each([
-  "not json",
-  JSON.stringify({ ...run, attempt: "2" }),
-  JSON.stringify({ ...run, databaseId: -1 }),
-])("invalid run output remains a decode failure: %s", async (stdout) => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({ stdout: textStream(stdout) });
-
-      const error = yield* Workflow.view({
-        repo: "owner/repo",
-        runId: 123,
-      }).pipe(
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        Effect.flip,
-      );
-
-      expect(error).toBeInstanceOf(GhDecodeError);
-    }),
-  );
+  expect(fake.requests.map((request) => request.path)).toEqual([
+    "repos/owner/repo/actions/runs/123/attempts/2/jobs?per_page=100&filter=latest",
+    "repos/owner/repo/actions/jobs/2/logs",
+    "repos/owner/repo/actions/jobs/3/logs",
+  ]);
 });
 
-test("nonzero list, view and logs exits propagate without decoding", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream("not json"),
-        stderr: textStream("forbidden"),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(4)),
-      });
+test("HTTP failures propagate and invalid output is a decode failure", async () => {
+  const fake = scriptedHttp([
+    { status: 403, body: { message: "forbidden" } },
+    { body: { ...rest, id: -1 } },
+  ]);
 
-      const provided = layer().pipe(Layer.provide(fake.layer));
-
-      for (const request of [
-        Workflow.list({ repo: "owner/repo" }).pipe(Effect.asVoid),
-        Workflow.view({ repo: "owner/repo", runId: 123 }).pipe(Effect.asVoid),
-        Workflow.logs({ repo: "owner/repo", runId: 123 }).pipe(Effect.asVoid),
-      ]) {
-        const error = yield* request.pipe(
-          Effect.provide(provided),
-          Effect.flip,
-        );
-
-        expect(error).toBeInstanceOf(GhCommandError);
-        expect(error).toMatchObject({ exitCode: 4, stderr: "forbidden" });
-      }
-
-      expect(fake.commands).toHaveLength(3);
-      expect(fake.releases()).toBe(3);
-    }),
+  const forbidden = await fake.fail(
+    Workflow.view({ repo: "owner/repo", runId: 123 }),
   );
+
+  expect(forbidden).toBeInstanceOf(GitHubHttpError);
+  expect(forbidden).toMatchObject({ status: 403 });
+  expect(
+    (await fake.fail(Workflow.view({ repo: "owner/repo", runId: 123 })))._tag,
+  ).toBe("GitHubDecodeError");
 });
 
-test.each([
-  0,
-  -1,
-  1.5,
-  Number.NaN,
-  Number.POSITIVE_INFINITY,
-  Number.MAX_SAFE_INTEGER + 1,
-])("invalid numeric options fail before spawning: %s", async (invalid) => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
-      const provided = layer().pipe(Layer.provide(fake.layer));
+test.each([0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+  "invalid numeric options fail before requesting: %s",
+  async (invalid) => {
+    const fake = scriptedHttp([]);
 
-      const requests = [
-        Workflow.list({ repo: "owner/repo", limit: invalid }),
-        Workflow.view({ repo: "owner/repo", runId: invalid }),
+    const failures = [
+      await fake.fail(Workflow.list({ repo: "owner/repo", limit: invalid })),
+      await fake.fail(Workflow.view({ repo: "owner/repo", runId: invalid })),
+      await fake.fail(
         Workflow.view({ repo: "owner/repo", runId: 123, attempt: invalid }),
-        Workflow.logs({ repo: "owner/repo", runId: 123, job: invalid }),
-        Stream.runDrain(Workflow.watch({ repo: "owner/repo", runId: invalid })),
-        Stream.runDrain(
-          Workflow.watch({ repo: "owner/repo", runId: 123, interval: invalid }),
-        ),
-      ];
+      ),
+    ];
 
-      for (const request of requests) {
-        expect(
-          yield* request.pipe(Effect.provide(provided), Effect.flip),
-        ).toBeInstanceOf(GhInvalidOptionsError);
-      }
+    for (const failure of failures)
+      expect(failure._tag).toBe("GitHubInvalidOptionsError");
 
-      expect(fake.commands).toHaveLength(0);
-    }),
-  );
-});
-
-test("option-like run IDs and implicit repositories are rejected at runtime", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
-      // @ts-expect-error Exercise callers that bypass the TypeScript contract.
-      const invalidId = Workflow.view({ repo: "owner/repo", runId: "--web" });
-
-      for (const request of [
-        invalidId.pipe(Effect.asVoid),
-        Workflow.list({ repo: "" }).pipe(Effect.asVoid),
-        Workflow.list({ repo: "--help" }).pipe(Effect.asVoid),
-      ]) {
-        expect(
-          yield* request.pipe(
-            Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-            Effect.flip,
-          ),
-        ).toBeInstanceOf(GhInvalidOptionsError);
-      }
-
-      expect(fake.commands).toHaveLength(0);
-    }),
-  );
-});
-
-test.each([
-  [{}, []],
-  [{ failedOnly: true }, ["--failed"]],
-  [{ job: 456 }, ["--job", "456"]],
-])("rerun selects the jobs to rerun: %o", async (selection, flags) => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner();
-
-      yield* Workflow.rerun({
-        repo: "owner/repo",
-        runId: 123,
-        ...selection,
-      }).pipe(Effect.provide(layer().pipe(Layer.provide(fake.layer))));
-      expect(fake.commands[0]).toMatchObject({
-        args: ["run", "rerun", "123", "--repo", "owner/repo", ...flags],
-      });
-    }),
-  );
-});
-
-test("watch emits both tagged pipes before failed exit, without retrying", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream("building"),
-        stderr: textStream("failed"),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
-      });
-
-      const chunks: Array<GhChunk> = [];
-
-      const stream = Workflow.watch({
-        repo: "owner/repo",
-        runId: 123,
-        interval: 5,
-      });
-
-      expect(fake.commands).toHaveLength(0);
-
-      const error = yield* stream.pipe(
-        Stream.runForEach((chunk) =>
-          Effect.sync(() => {
-            chunks.push(chunk);
-          }),
-        ),
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-        Effect.flip,
-      );
-
-      expect(chunks).toContainEqual(
-        GhChunk.cases.Stdout.make({ text: "building" }),
-      );
-      expect(chunks).toContainEqual(
-        GhChunk.cases.Stderr.make({ text: "failed" }),
-      );
-      expect(error).toBeInstanceOf(GhCommandError);
-      expect(error).toMatchObject({ exitCode: 1, stderr: "failed" });
-      expect(fake.commands).toHaveLength(1);
-      expect(fake.commands[0]).toMatchObject({
-        args: [
-          "run",
-          "watch",
-          "123",
-          "--repo",
-          "owner/repo",
-          "--compact",
-          "--exit-status",
-          "--interval",
-          "5",
-        ],
-      });
-      expect(fake.releases()).toBe(1);
-    }),
-  );
-});
-
-test("early watch cancellation finalises the child and defaults to a three-second interval", async () => {
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const fake = yield* fakeSpawner({
-        stdout: textStream("ready").pipe(Stream.concat(Stream.never)),
-        exitCode: Effect.never,
-      });
-
-      const chunks = yield* Workflow.watch({
-        repo: "owner/repo",
-        runId: 123,
-      }).pipe(
-        Stream.take(1),
-        Stream.runCollect,
-        Effect.provide(layer().pipe(Layer.provide(fake.layer))),
-      );
-
-      expect(chunks).toEqual([GhChunk.cases.Stdout.make({ text: "ready" })]);
-      expect(fake.commands[0]).toMatchObject({
-        args: [
-          "run",
-          "watch",
-          "123",
-          "--repo",
-          "owner/repo",
-          "--compact",
-          "--exit-status",
-          "--interval",
-          "3",
-        ],
-      });
-      expect(fake.releases()).toBe(1);
-    }),
-  );
-});
-
-test.each([false, true])(
-  "watch inherits the core timeout unless disabled=%s",
-  async (disabled) => {
-    await Effect.runPromise(
-      Effect.gen(function* () {
-        const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-        const fake = yield* fakeSpawner({ exitCode: Deferred.await(exit) });
-
-        const fiber = yield* Workflow.watch(
-          { repo: "owner/repo", runId: 123 },
-          disabled ? { timeout: null } : undefined,
-        ).pipe(
-          Stream.runDrain,
-          Effect.provide(
-            layer({ timeout: "1 second" }).pipe(Layer.provide(fake.layer)),
-          ),
-          Effect.forkChild,
-        );
-
-        yield* Deferred.await(fake.spawned);
-        yield* TestClock.adjust("2 seconds");
-
-        if (disabled) {
-          expect(fake.releases()).toBe(0);
-          yield* Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0));
-          yield* Fiber.join(fiber);
-        } else {
-          expect(yield* Fiber.join(fiber).pipe(Effect.flip)).toBeInstanceOf(
-            GhTimeoutError,
-          );
-        }
-
-        expect(fake.releases()).toBe(1);
-      }).pipe(Effect.provide(TestClock.layer())),
-    );
+    expect(fake.requests).toHaveLength(0);
   },
 );
+
+test.each([
+  [{}, "actions/runs/123/rerun"],
+  [{ failedOnly: true }, "actions/runs/123/rerun-failed-jobs"],
+  [{ job: 456 }, "actions/jobs/456/rerun"],
+])("rerun selects the jobs to rerun: %o", async (selection, endpoint) => {
+  const fake = scriptedHttp([{}]);
+
+  await fake.run(
+    Workflow.rerun({ repo: "owner/repo", runId: 123, ...selection }),
+  );
+  expect(fake.requests[0]).toMatchObject({
+    method: "POST",
+    path: `repos/owner/repo/${endpoint}`,
+  });
+});
+
+test("dispatch posts the ref, defaulting to the default branch", async () => {
+  const fake = scriptedHttp([{ body: { default_branch: "main" } }, {}]);
+
+  await fake.run(
+    Workflow.dispatch({
+      repo: "owner/repo",
+      workflow: "ci.yml",
+      inputs: { a: "1" },
+    }),
+  );
+  expect(fake.requests[1]).toMatchObject({
+    method: "POST",
+    path: "repos/owner/repo/actions/workflows/ci.yml/dispatches",
+    body: { ref: "main", inputs: { a: "1" } },
+  });
+});
+
+test("watch polls until the run completes", async () => {
+  const fake = scriptedHttp([
+    { body: rest },
+    { body: { ...rest, status: "completed", conclusion: "success" } },
+  ]);
+
+  const runs = await fake.run(
+    Stream.runCollect(
+      Workflow.watch({ repo: "owner/repo", runId: 123, interval: 1 }),
+    ),
+  );
+
+  expect(runs.map((entry) => entry.status)).toEqual([
+    "in_progress",
+    "completed",
+  ]);
+});

@@ -1,20 +1,12 @@
 import { expect, test } from "bun:test";
 import * as Org from "../src/org.js";
-import * as Status from "../src/status.js";
-import { scriptedSpawner } from "./helpers.js";
+import { scriptedHttp } from "./helpers.js";
 
-test("org list returns logins and status passes its filters", async () => {
-  const gh = scriptedSpawner([
-    { stdout: "cli\nnode\n" },
-    { stdout: "Assigned Issues\n" },
+test("org list returns logins up to the limit", async () => {
+  const fake = scriptedHttp([
+    { body: [{ login: "cli" }, { login: "node" }, { login: "other" }] },
   ]);
 
-  expect(await gh.run(Org.list({ limit: 100 }))).toEqual(["cli", "node"]);
-  expect(
-    await gh.run(Status.get({ exclude: ["cli/cli", "cli/go-gh"], org: "cli" })),
-  ).toBe("Assigned Issues\n");
-  expect(gh.args()).toEqual([
-    ["org", "list", "--limit", "100"],
-    ["status", "--exclude", "cli/cli,cli/go-gh", "--org", "cli"],
-  ]);
+  expect(await fake.run(Org.list({ limit: 2 }))).toEqual(["cli", "node"]);
+  expect(fake.requests[0]?.path).toBe("user/orgs?per_page=100");
 });
