@@ -1,5 +1,4 @@
-import { Effect, Option, Stream } from "effect";
-import * as Api from "./api.js";
+import { Effect, Stream } from "effect";
 import { Gh, type GhOptions } from "./gh.js";
 
 const hostArgs = (hostname: string | undefined) =>
@@ -37,32 +36,6 @@ export const hasToken = Effect.fn("Auth.hasToken")(function* (
       Effect.as(true),
       Effect.catchTag("GhCommandError", () => Effect.succeed(false)),
     );
-});
-
-/**
- * Classic OAuth scopes of the active token, read from the `x-oauth-scopes`
- * header without reading the token. None for fine-grained and installation
- * tokens, which do not report classic scopes.
- */
-export const scopes = Effect.fn("Auth.scopes")(function* (
-  hostname = "github.com",
-  options?: Omit<GhOptions, "stdin">,
-) {
-  const headers = yield* Api.headers({
-    endpoint: "user",
-    method: "HEAD",
-    hostname,
-    ...(options && { options }),
-  });
-
-  return Option.fromNullishOr(headers["x-oauth-scopes"]).pipe(
-    Option.map((value) =>
-      value
-        .split(",")
-        .map((scope) => scope.trim())
-        .filter((scope) => scope !== ""),
-    ),
-  );
 });
 
 /** Input for {@link login}. */
