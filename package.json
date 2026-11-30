@@ -1,6 +1,6 @@
 {
   "name": "@timmo001/effect-gh",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "An Effect v4 client for GitHub's REST and GraphQL APIs, with typed errors, retries and uploads",
   "license": "Apache-2.0",
   "type": "module",
