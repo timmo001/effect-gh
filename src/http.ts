@@ -11,12 +11,7 @@ import {
   Schema,
   Stream,
 } from "effect";
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientRequest,
-  HttpClientResponse,
-} from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import {
   GitHubDecodeError,
   GitHubFileError,
@@ -181,6 +176,27 @@ const numberHeader = (
   const value = Number(raw);
 
   return Number.isFinite(value) ? value : undefined;
+};
+
+/**
+ * The URL in a `Link` header's `rel="next"` entry, which is how GitHub pages
+ * REST lists. Parsed here rather than with `HttpClientResponse.link`, which
+ * Effect 4.1.0 doesn't have and the peer range still allows.
+ */
+export const nextLink = (
+  headers: Readonly<Record<string, string>>,
+): Option.Option<string> => {
+  for (const entry of (headers["link"] ?? "").split(",")) {
+    const match = /<([^>]+)>\s*;\s*rel="?([^";]+)"?/.exec(entry);
+
+    if (
+      match?.[1] !== undefined &&
+      match[2]?.trim().split(/\s+/).includes("next") === true
+    )
+      return Option.some(match[1]);
+  }
+
+  return Option.none();
 };
 
 /** The `x-ratelimit-remaining` and `x-ratelimit-reset` headers, when both are present. */
@@ -379,7 +395,7 @@ export const layerHttpClient = (
               catch: (cause) => new GitHubInvalidOptionsError({ cause }),
             });
 
-            const { response, result } = yield* transport(
+            const { result } = yield* transport(
               HttpClientRequest.get(url, {
                 headers: {
                   ...baseHeaders,
@@ -395,10 +411,10 @@ export const layerHttpClient = (
 
             const value = yield* decodeJson(page, result.text);
 
-            const next = HttpClientResponse.link(response, "next").pipe(
+            const next = nextLink(result.headers).pipe(
               Option.map((target): RestRequest => ({
                 method: "GET",
-                endpoint: target.href,
+                endpoint: target,
                 ...(current.hostname !== undefined && {
                   hostname: current.hostname,
                 }),
