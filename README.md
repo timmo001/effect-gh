@@ -1,25 +1,24 @@
 # effect-gh
 
-An Effect v4 SDK for the GitHub CLI (`gh`).
+An Effect v4 client for GitHub's REST and GraphQL APIs, with typed errors,
+retries and uploads.
 
 Inspired by the Effect-native API in
 [dmmulroy/herdr-ts-sdk](https://github.com/dmmulroy/herdr-ts-sdk).
 
 ## Requirements
 
-- Effect matching `peerDependencies.effect` in [package.json](package.json), with
-  a compatible consumer-chosen platform adapter.
-- GitHub CLI 2.97.0 or later, installed and authenticated through `gh auth login`
-  or its standard token environment variables. `Api.raw`, `Api.text`,
-  `Api.empty` and `PullRequest.diff` pass `--allow-escape-sequences`, which
-  older releases reject.
+- Effect matching `peerDependencies.effect` in [package.json](package.json).
+- A GitHub token: a personal access token, an app installation token or the
+  token of a signed-in GitHub CLI. See [Authentication](#authentication).
 - An ESM consumer. Bun runs the TypeScript source directly; Node uses the compiled
-  JavaScript in a built package. The platform adapter stays a consumer dependency.
+  JavaScript in a built package.
+
+The main entry sends requests with `fetch`, so it needs no platform adapter and
+runs anywhere `fetch` does. The GitHub CLI is only needed for
+`Auth.layerFromGhCli` and the [`/cli` subpath](#the-cli-subpath).
 
 ## Install
-
-The commands below read Effect and Node adapter versions from the installed SDK's
-`package.json`. The Node adapter also works in Bun.
 
 ### Bun
 
@@ -27,8 +26,7 @@ Run from your application directory:
 
 ```sh
 bun add github:timmo001/effect-gh
-bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')" \
-  "@effect/platform-node@$(bun -p 'require("@timmo001/effect-gh/package.json").devDependencies["@effect/platform-node"]')"
+bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')"
 ```
 
 Commit `package.json` and `bun.lock` in your application to preserve the resolved
@@ -50,8 +48,7 @@ git clone https://github.com/timmo001/effect-gh.git .effect-gh
     mise exec -- npm pack --pack-destination ..
 )
 bun add ./timmo001-effect-gh-*.tgz
-bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')" \
-  "@effect/platform-node@$(bun -p 'require("@timmo001/effect-gh/package.json").devDependencies["@effect/platform-node"]')"
+bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')"
 ```
 
 Keep the archive with your application for repeatable installs. The `.effect-gh`
@@ -62,102 +59,95 @@ install directly from npm:
 
 ```sh
 bun add @timmo001/effect-gh
-bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')" \
-  "@effect/platform-node@$(bun -p 'require("@timmo001/effect-gh/package.json").devDependencies["@effect/platform-node"]')"
+bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')"
 ```
 
-### GitHub authentication
+## Authentication
 
-Install [GitHub CLI](https://cli.github.com/) separately, then authenticate:
+The `GitHub` service needs a token. Pick where it comes from:
 
-```sh
-gh auth login
-gh auth status
+```ts
+import { Redacted } from "effect";
+import { Auth, layer } from "@timmo001/effect-gh";
+
+// GH_TOKEN, then GITHUB_TOKEN, from the environment.
+const fromEnv = Auth.layerFromEnv();
+
+// A token you already hold. Always a Redacted, so it can't reach logs or errors.
+const fromToken = layer({ token: Redacted.make(process.env.MY_TOKEN ?? "") });
+
+// The account the GitHub CLI is signed in to. Runs `gh auth token` once when the
+// layer builds, then talks to the API directly. Needs a ChildProcessSpawner.
+const fromGhCli = Auth.layerFromGhCli();
 ```
 
-For automation, supply `GH_TOKEN` or another gh-supported authentication
-configuration through the environment. The SDK uses it without a separate login.
+Every layer here needs a `FileSystem` too, which uploads use to read local files.
+Provide one such as `NodeServices.layer` from `@effect/platform-node`.
 
-## Agent skill
+`layer(options)` takes `token`, and optionally `baseUrl`, `userAgent` and
+`timeout` (an Effect duration, none by default). `Auth.layerFromEnv(settings?)`
+and `Auth.layerFromGhCli({ hostname?, ...settings }, ghOptions?)` take the same
+settings without the token. `Auth.Token.fromEnv` and `Auth.Token.fromGhCli` give
+the token itself. `Auth.scopes()` returns the token's classic OAuth scopes from
+the `x-oauth-scopes` header, or `None` for fine-grained and installation tokens.
 
-[The effect-gh skill](https://github.com/timmo001/effect-gh/blob/main/skills/effect-gh/SKILL.md)
-guides Effect integrations towards the package and its current documentation.
-It follows the [Agent Skills specification](https://agentskills.io/specification).
-Install it with:
+For GitHub Enterprise Server, set `baseUrl` to `https://HOST/api/v3`, or pass
+`hostname` to `Auth.layerFromGhCli`. Operations also accept a `HOST/OWNER/REPO`
+repository, and requests take a `hostname`; those use that host's `/api/v3` root.
 
-```sh
-npx skills add timmo001/effect-gh
-```
-
-Or import the complete `skills/effect-gh/` directory unchanged into your skill
-collection; it has no client-specific configuration or local path dependencies.
+`layerFromGhCli` is the only part of the main entry that runs `gh`. Provide the
+platform layer for its `ChildProcessSpawner`, for example `NodeServices.layer`
+from `@effect/platform-node`.
 
 ## Core SDK
 
-`Gh` is the service tag. `layer(options?)` captures the consumer-provided
-`ChildProcessSpawner` and starts no processes until an operation runs. Consumers
-choose their platform layer and runtime. For example, with `@effect/platform-node`:
+`GitHub` is the service tag. Its layer holds the token and sends requests with
+`fetch`; nothing runs until an operation does. Consumers choose the runtime.
 
 ```ts
-import { NodeServices } from "@effect/platform-node";
-import { Effect, Layer, Schema } from "effect";
-import { Gh, layer } from "@timmo001/effect-gh";
-
-const ghLayer = layer({ timeout: "30 seconds" }).pipe(
-  Layer.provide(NodeServices.layer),
-);
+import { Effect, Schema } from "effect";
+import { Auth, GitHub } from "@timmo001/effect-gh";
 
 const program = Effect.gen(function* () {
-  const gh = yield* Gh;
-  return yield* gh.json(
-    ["api", "user"],
+  const github = yield* GitHub;
+  return yield* github.rest(
+    { endpoint: "user", method: "GET" },
     Schema.Struct({ login: Schema.String }),
   );
-}).pipe(Effect.provide(ghLayer));
+}).pipe(Effect.provide(Auth.layerFromEnv()));
 ```
 
-- `execute(args, options?)` returns `{ stdout, stderr, exitCode }` on exit zero.
-  It buffers both UTF-8 outputs in memory, so use `stream` for large output.
-- `json(args, schema, options?)` decodes stdout as JSON through the supplied
-  Schema, preserving its decoding service requirements. Supply any `--json`
-  fields required by the selected `gh` command yourself.
-- `stream(args, options?)` emits `{ _tag: "Stdout" | "Stderr", text }` chunks.
-  It drains both pipes concurrently with backpressure and preserves order within
-  each pipe, with no ordering guarantee between pipes. Chunk boundaries are not
-  line boundaries. Completion waits for both pipes and a successful exit.
-- `interactive(args, options?)` runs on the terminal's stdin, stdout and stderr,
-  without the SDK's prompt and colour overrides, so gh and git can show progress
-  and ask for credentials. Output is not captured; a nonzero exit fails with
-  `GhCommandError`.
+- `send(request)` returns the status, lower-cased headers and body text.
+- `rest(request, schema)` decodes one JSON response.
+- `restPages(request, pageSchema)` follows `Link` headers and streams each
+  decoded page.
+- `graphql(query, variables, schema, { hostname }?)` posts a document and decodes
+  `data`.
+- `upload({ repositoryId, path, contentType })` uploads an attachment.
+- `rateLimit(resource)` returns an `Option` of the quota the last response for
+  that resource reported.
 
-Prefer the typed operations below. Reach for the raw methods only for a command
-the SDK does not cover yet, and add a typed operation for it when it sticks.
+A request has a `method`, an `endpoint` and optionally `hostname`, `query`,
+`headers` and a JSON `body`. Prefer the typed operations below and the
+[`Api`](#api-requests) helpers; reach for the service methods when you need
+something they don't cover.
 
-`GhOptions` accepts `executable` (default `gh`), `cwd`, `env`, `stdin` (string or
-`Uint8Array`), `timeout` (an Effect duration) and `maxOutputBytes`, which stops a
-command with `GhOutputLimitError` once stdout passes that size. Call options override layer
-defaults; environment entries merge. `timeout: null` disables a layer timeout.
-Timeouts cover spawning, execution and output draining, rather than idle time.
-There is no timeout by default. Schema decoding runs after the subprocess timeout.
+`layerHttpClient` builds the same layer on top of an Effect `HttpClient`, for
+consumers that supply their own.
 
-Commands pass literal argv without a shell. The platform inherits the environment,
-including existing `gh` authentication and configuration. Supplied environment
-entries override inherited values; `undefined` removes a value. The SDK always
-disables prompts, colour, forced TTY and spinners, and selects `cat` as the pager.
-Stdin is closed unless supplied explicitly. No operation is automatically retried.
+Errors are tagged and form the union `GitHubError`:
 
-Errors are tagged `GhCommandError` (nonzero exit with exit code, stdout and
-stderr), `GhPlatformError` (spawn or pipe failure), `GhTimeoutError`,
-`GhOutputLimitError`, `GhDecodeError` (invalid JSON or a schema mismatch), or
-`GhInvalidOptionsError` (operation options rejected before spawning). Command errors retain only
-the last 65,536 UTF-16 code units of each output and flag truncation with
-`stdoutTruncated` and `stderrTruncated`.
-The stream emits trailing output before reporting a nonzero exit.
+- `GitHubHttpError`: a non-success status, with `status`, `method`, `url`,
+  `message`, `documentationUrl`, `retryAfter` and `rateLimit` headers.
+- `GitHubGraphQLError`: a GraphQL response with `errors`, each with its message,
+  type and path.
+- `GitHubNetworkError`: the request never got a response.
+- `GitHubTimeoutError`: the layer's `timeout` elapsed.
+- `GitHubDecodeError`: a response that isn't JSON or doesn't match the schema.
+- `GitHubInvalidOptionsError`: operation options rejected before sending.
+- `GitHubFileError`: a local file for an upload couldn't be read.
 
-Interruption, timeout and early stream termination close the child scope. The
-platform terminates the child, escalating after one second if needed. An early
-consumer stop does not validate the final exit code. Interruptions remain Effect
-interruptions rather than being converted into SDK errors.
+Interruption stays an Effect interruption rather than becoming an SDK error.
 
 ## API requests
 
@@ -165,11 +155,8 @@ interruptions rather than being converted into SDK errors.
 a request whose body is not needed, such as a 204 mutation. `Api.text(request)`
 returns the body as text, for raw file contents and other non-JSON media types.
 `Api.headers(request)` returns the response headers with lower-cased names; use
-method `HEAD` to skip the body. `Api.raw(request)` returns the buffered output
-and exit code. Every request specifies a method, which the SDK passes
-explicitly to `gh api`. `raw`, `text` and `empty` return non-JSON bodies
-verbatim, including terminal escape sequences that piped gh would otherwise
-refuse; gh sanitises JSON responses either way.
+method `HEAD` to skip the body. `Api.raw(request)` returns the status, headers
+and body text. Every request specifies a method.
 
 ```ts
 import { Api } from "@timmo001/effect-gh";
@@ -187,24 +174,22 @@ const subscription = Api.empty({
 });
 ```
 
-Requests accept `hostname`, `headers`, `query`, a JSON `body`, and core overrides
-under `options`. Query values are URL-encoded; arrays repeat the key. JSON bodies
-go through stdin rather than CLI field interpolation. Bodyless calls clear any
-layer-level stdin.
+Requests accept `hostname`, `headers`, `query` and a JSON `body`. Query values
+are URL-encoded; arrays repeat the key.
 
-`Api.pages(request, pageSchema)` runs a bodyless REST GET with
-`--paginate --slurp`. The result is an array of decoded **pages**, not flattened
-items: use an array schema for array endpoints, or an object schema for envelopes
-such as `{ workflow_runs: [...] }`. It buffers all pages and does not provide a
-snapshot-consistency guarantee. For GraphQL, use [`Graphql.query`](#graphql).
+`Api.pages(request, pageSchema)` runs a bodyless REST GET and follows `Link`
+headers. The result is an array of decoded **pages**, not flattened items: use an
+array schema for array endpoints, or an object schema for envelopes such as
+`{ workflow_runs: [...] }`. It buffers all pages and does not provide a
+snapshot-consistency guarantee. `Api.pageStream(request, pageSchema)` gives the
+pages as a `Stream`. For GraphQL, use [`Graphql.query`](#graphql).
 
 `Api.conditional(request, schema, validators?)` runs a REST GET that sends the
 `etag` and `lastModified` from an earlier response as `If-None-Match` and
 `If-Modified-Since`. It returns `Modified` with the decoded body and the
 validators for next time, or `NotModified` when GitHub answers 304, which costs
 no primary rate limit. Both carry the response headers, such as
-`x-poll-interval` for notifications. gh exits 1 on a 304; the SDK treats that
-as `NotModified` rather than an error. GraphQL has no conditional requests.
+`x-poll-interval` for notifications. GraphQL has no conditional requests.
 
 ```ts
 import { Api } from "@timmo001/effect-gh";
@@ -212,7 +197,7 @@ import { Effect, Schema } from "effect";
 
 const poll = (validators: Api.Validators) =>
   Api.conditional(
-    { endpoint: "notifications" },
+    { endpoint: "notifications", method: "GET" },
     Schema.Array(Schema.Struct({ id: Schema.String })),
     validators,
   ).pipe(
@@ -227,40 +212,47 @@ const poll = (validators: Api.Validators) =>
 
 ### Retries
 
-No SDK operation retries automatically. Mutations can have taken effect even
-when the CLI times out or loses the connection, so only retry known-idempotent
-reads, and do not transparently replay a stream after it has emitted output.
+`send`, `rest`, `graphql` and every operation fail on the first error and never
+retry by themselves. Mutations can have taken effect even when the connection
+drops, so only retry known-idempotent reads.
 
-`Gh.retryTransient(options?)` retries an effect failing with `GhError` while
-`isTransient` holds: timeouts, rate limits, HTTP 408, 429 and 5xx gateway
-statuses, and network failures. It defaults to three retries with jittered
+`GitHub.retryTransient(options?)` retries an effect failing with `GitHubError`
+while `isTransient` holds: timeouts, network failures, HTTP 408 and 5xx gateway
+statuses, and rate limits. It defaults to three retries (`times`) with jittered
 exponential backoff from 250 milliseconds, capped at 10 seconds
 (`defaultRetrySchedule`); pass `schedule` or `times` to change either. Decode
-errors, authentication failures and check-status exits are not transient.
+errors, authentication failures and other 4xx statuses are not transient.
+
+A 403 or 429 is a rate limit when it carries `retry-after` or
+`x-ratelimit-remaining: 0`. The retry then waits until the reset (or the
+`retry-after` seconds) plus one second instead of backing off, and gives up with
+the original error when that wait is longer than `maxWait`, 60 seconds by
+default.
 
 ```ts
-import { Api, Gh } from "@timmo001/effect-gh";
+import { Api, GitHub } from "@timmo001/effect-gh";
 import { Schema } from "effect";
 
 const viewer = Api.json(
   { endpoint: "user", method: "GET" },
   Schema.Struct({ login: Schema.String }),
-).pipe(Gh.retryTransient({ times: 2 }));
+).pipe(GitHub.retryTransient({ times: 2, maxWait: "30 seconds" }));
 ```
 
-`isRateLimited(error)` and `httpStatus(error)` expose the same classification
-for consumers mapping `GhError` into their own errors.
+`isTransient(error)`, `isRateLimited(error)`, `rateLimitWait(error)` and
+`httpStatus(error)` expose the same classification for consumers mapping
+`GitHubError` into their own errors.
 
 ### Rate limits
 
-`RateLimit.get(resource?, options?)` reads the `core` (default), `graphql` or
-`search` quota from `gh api rate_limit`, which does not count against it.
-`RateLimit.cached(timeToLive, options?)` builds an Effect `Cache` of those reads
-keyed by resource. Failed reads are not kept, and `Cache.invalidate` forces a
-fresh read after a rate-limited failure. `RateLimit.guard(cache, options?)`
-checks that cache before a request: once remaining requests drop to
-`minRemaining` (default 0) it sleeps until the reset when that is within
-`maxWait` (default 60 seconds), and otherwise fails with `RateLimitExhausted`.
+`RateLimit.get(resource?)` reads the `core` (default), `graphql` or `search`
+quota. It uses the `x-ratelimit-*` headers of the last response for that
+resource, and falls back to `GET /rate_limit`, which does not count against it.
+`RateLimit.cached(timeToLive)` builds an Effect `Cache` of those reads keyed by
+resource. Failed reads are not kept, and `Cache.invalidate` forces a fresh read
+after a rate-limited failure. `RateLimit.guard(cache, options?)` checks that
+cache before a request: once remaining requests drop to `minRemaining` (default 0) it sleeps until the reset when that is within `maxWait` (default 60 seconds),
+and otherwise fails with `RateLimitExhausted`.
 
 ## Repository and issues
 
@@ -272,57 +264,47 @@ const issues = Issue.list({ repo: "owner/repo", state: "open", limit: 50 });
 const issue = Issue.view(42, { repo: "owner/repo" });
 ```
 
-`Repository.view(repo?, options?)` returns the repository name, URL, privacy and
-nullable default branch. Omitting the selector uses gh's working-directory
-context. Issue list/view also accept an optional `repo`, plus core execution
-options as their final argument. Lists default to 30 open issues, and support
-state, limit, labels, assignee and search filters. `Issue.view` includes the body.
-Invalid numeric limits and selectors fail with `IssueInvalidInput` before spawning.
+Repositories are `OWNER/REPO`, or `HOST/OWNER/REPO` for Enterprise Server. There
+is no working-directory fallback, so `repo` is required wherever an operation
+needs one. Issues are numbers or issue URLs, which name their own repository.
+Invalid selectors and numeric options fail with `GitHubInvalidOptionsError`
+before any request.
+
+`Repository.view(repo)` returns the repository name, URL, privacy and nullable
+default branch. `Issue.list` defaults to 30 open issues and supports state,
+limit, labels, assignee and search filters. `Issue.view` includes the body.
 
 `Issue.get` and `Issue.query` take a `fields` tuple, such as
-`["number", "body", "labels", "comments"]`, and decode exactly those fields.
-The fields include `issueType`, `parent`, `subIssues`, `subIssuesSummary`,
-`blockedBy` and `blocking`; linked issues carry their number, title, URL, state
-and repository. `Issue.list` and `query` also filter by issue `type` name.
-`Issue.create` returns the new issue's URL; `edit`, `comment`, `close` and
-`reopen` cover the common mutations. `close` takes an optional `comment`,
-`reason` (`completed`, `not planned` or `duplicate`) and `duplicateOf`, and
-`reopen` a `comment`. `create` sets a `type`, `parent`, `blockedBy` and
-`blocking`; `edit` sets or removes the type and parent, and adds or removes
-sub-issues and blocked-by or blocking issues, by number or URL. `create`, `edit`
-and `comment` (and `PullRequest.create`, `edit` and `comment`) upload image and video
-`attachments` through `--attach`, as `<file>` or `<file>#<alt text>`. When some
-uploads fail, gh still saves the rest and exits non-zero.
+`["number", "body", "labels", "comments"]`, and decode exactly those fields,
+including `assignees`, `milestone`, `stateReason`, `issueType`, `parent`,
+`subIssues`, `subIssuesSummary`, `blockedBy` and `blocking`. `PullRequest.get`
+and `PullRequest.query` work the same way, with `files`, `milestone`,
+`additions`, `deletions`, `changedFiles`, `mergeable`, `mergedBy` and more.
+Fields that need Projects or reactions (`projectCards`, `projectItems`,
+`reactionGroups`), plus `statusCheckRollup` (use `PullRequest.checks`),
+`latestReviews`, `reviewRequests` and `closingIssuesReferences`, aren't selectable.
 
-`Issue.remove` deletes without a prompt, and can't be undone. `lock` takes an
-optional `reason` (`off_topic`, `resolved`, `spam` or `too_heated`), `unlock`,
-`pin` and `unpin` take the issue, and `transfer` returns the new issue's URL.
-`Issue.linkedBranches` lists an issue's linked branches as `{ name, url }`, and
-`Issue.develop` creates one (with `base`, `name`, `branchRepo`, `checkout` and
-`worktree`) and returns its URL. `Issue.status` returns the `createdBy`,
-`assigned` and `mentioned` issues.
+Authors of issues and pull requests (and `mergedBy`) read through GraphQL name a
+Bot as `app/<login>`, such as `app/renovate`, like `gh` does. Comment and review
+authors stay plain (`renovate`), as in `gh`, and REST reads (`Comment`, `Review`,
+releases and search) keep GitHub's `renovate[bot]`. Match each form if you
+compare logins across surfaces.
 
-`Repository.clone` captures output, so pass non-interactive git settings in
-`env`. `Repository.cloneInteractive` clones on the terminal. Both accept extra
-`gitArgs`. `Repository.browse` opens a repository or one of its sections.
-`Repository.readFile({ repo?, path, ref? })` reads a text file and
-`Repository.readDir({ repo?, path?, ref? })` lists a directory's name, path,
-type, size, Git SHA and mode, both without cloning. They wrap gh's preview
-`repo read-file` and `read-dir`.
+`Issue.create` returns the new issue's URL; `edit`, `comment`,
+`close` and `reopen` cover the common mutations. `Issue.remove` deletes without a
+prompt, and can't be undone. `lock`, `unlock`, `pin`, `unpin`, `transfer`,
+`linkedBranches`, `develop` and `status` cover the rest.
 
-`Repository.create` takes a `visibility` and returns the new URL. `edit` changes
-only the settings given, with booleans such as `enableWiki: false`; setting a
-`visibility` also accepts gh's visibility-change warning. `remove` (needs an
-explicit `repo` and the `delete_repo` scope), `archive`, `unarchive` and `rename`
-skip the prompt. `fork` never clones or adds a remote unless asked. `list`
-decodes a user's or organisation's repositories. `setDefault`, `unsetDefault`,
-`viewDefault` and `sync` cover the rest.
+`create`, `edit` and `comment` on issues and pull requests upload image and
+video [`attachments`](#attachments).
 
-`Autolink` (`create`, `remove`, `list`, `view`) and `DeployKey` (`add`,
-`remove`, `list`) manage a repository's autolinks and deploy keys; the lists
-and `Autolink.view` decode gh's JSON. `Template.gitignoreList`, `gitignoreView`,
-`licenseList` and `licenseView` return gh's text. `Ruleset.list`, `view` and
-`check` return gh's text too, since `gh ruleset` has no JSON output.
+`Repository.readFile({ repo, path, ref? })` reads a text file and
+`Repository.readDir({ repo, path?, ref? })` lists a directory, both without
+cloning. `Repository.create`, `edit`, `remove` (needs the `delete_repo` scope),
+`fork`, `list`, `archive`, `unarchive`, `rename` and `sync` cover the rest.
+`Autolink` and `DeployKey` manage a repository's autolinks and deploy keys.
+`Template` returns `.gitignore` and licence templates and `Ruleset` lists and
+views rulesets, both as structured values.
 
 ### Issue artifacts
 
@@ -331,43 +313,13 @@ import { IssueArtifact } from "@timmo001/effect-gh";
 
 const artifacts = IssueArtifact.list(142, { repo: "owner/repo" });
 const plan = IssueArtifact.view(142, 2, { repo: "owner/repo" });
-const created = IssueArtifact.create(142, {
-  repo: "owner/repo",
-  sources: ["docs/plan.md#Sign-in plan", "https://example.com/runbook"],
-});
-const restored = IssueArtifact.edit(142, 2, {
-  repo: "owner/repo",
-  restoreVersion: 5,
-});
 ```
 
-`IssueArtifact` wraps `gh issue artifact`, which is in private preview: gh
-refuses it on repositories that aren't enrolled. Issues are numbers or URLs and
-artifacts are numbers; each call takes an optional `repo` and core execution
-options last.
-
-- `list` returns every artifact, or a `type` and `limit`, with its ID, number,
-  name, type (`generic`, `plan`, `link` or `embedded_html`), body, HTML, URL,
-  creator, last editor and times. Actors and times are null when unknown.
-  `view` adds the edit history in `versions`, newest first.
-- `create` makes one artifact per file or URL in `sources`, or one from `body`
-  or `bodyFile` (`-` reads `stdin`) with a `name`. `type` sets every document's
-  type. `edit` renames, replaces content, appends `attachments`, or saves
-  `restoreVersion` as a new version, which can't be combined with the others.
-- `download` writes `<number>-<name>` files for the given `artifacts`, or all
-  of them, into `directory`, or one to `output`, with `clobber`,
-  `skipExisting` and a single artifact's `version`. `content` returns one
-  artifact's content, or an earlier version's, as text.
-- `create`, `edit` and `download` return one `Result` per artifact: `status`
-  (`created`, `updated`, `restored`, `skipped` or `failed`), `number`, `name`
-  (the path for a download), `source` and `reason`. gh exits 1 after any
-  failure, so pass `GhCommandError.stdout` to `IssueArtifact.parseResults` to
-  see what was still saved.
-- `remove` deletes artifacts without a prompt; deleted artifacts can't be
-  restored.
-
-Invalid numbers and repositories fail with `GhInvalidOptionsError` before
-spawning.
+Issue artifacts are in public preview: GitHub refuses them on repositories that
+aren't enrolled. Bodies are text only; there are no file sources. `list`,
+`view`, `create`, `edit`, `content` and `remove` take an issue, an artifact and
+`repo`. Downloading artifacts to disk and parsing the CLI's results moved to the
+[`/cli` subpath](#the-cli-subpath).
 
 ## Pull requests
 
@@ -382,33 +334,16 @@ const checks = PullRequest.checks(42, {
 });
 ```
 
-Pull request options require `repository` and accept core execution overrides.
-Lists default to 30 open PRs, with optional state, limit, base and head filters.
-List/view return number, title, URL, state, draft status, head branch and head SHA.
-
-`PullRequest.checks` returns `{ checks, status, exitCode }`. Valid check output
-from exits 0, 1 and 8 is data with status `success`, `failure` or `pending`.
-Genuine command failures retain their typed error; no command is re-executed to
-retrieve its output.
+Pull requests are numbers or URLs; branch names are not selectors. Options take
+`repository`. Lists default to 30 open PRs, with optional state, limit, base and
+head filters.
 
 `PullRequest.get` and `PullRequest.query` take a `fields` tuple and decode
-exactly those fields, including body, author, merge state, review decision,
-comments, reviews and labels. `get` defaults to the working directory's current
-branch and repository. `create` returns the URL; `edit`, `merge` (now or
-`auto`), `disableAutoMerge` and `diff` cover the rest. `diff` returns the patch
-verbatim, escape sequences included. `close` (with a `comment` and
-`deleteBranch`), `reopen` (with a `comment`), `ready` (back to draft with
-`undo`) and `comment` change its state or add a comment.
-
-`PullRequest.checkout` checks a pull request out in the `cwd` of its options,
-with `branch`, `detach`, `force`, `recurseSubmodules` and `worktree`. `lock`
-(with a `reason`) and `unlock` control its conversation. `revert` opens a revert
-pull request and returns its URL. `review` posts an `approve`, `request-changes`
-or `comment` review with an optional `body`, which gh needs for the latter two.
-`updateBranch` merges the base branch in, or rebases with `method: "rebase"`.
-`status` returns `{ currentBranch, createdBy, needsReview }`; `currentBranch`
-is missing when the current branch has no pull request, or when `repository`
-is given.
+exactly those fields. `create` returns the URL; `edit`, `merge` (now or
+`auto`), `disableAutoMerge`, `diff`, `close`, `reopen`, `ready`, `comment`,
+`lock`, `unlock`, `revert`, `review`, `updateBranch` and `status` cover the
+rest. `PullRequest.checkout` needs git, so it is on the
+[`/cli` subpath](#the-cli-subpath).
 
 ## Workflow runs
 
@@ -423,35 +358,31 @@ const logs = Workflow.logs({
   attempt: 2,
   failedOnly: true,
 });
-const progress = Workflow.watch(
-  { repo: "owner/repo", runId: 123, interval: 3 },
-  { timeout: null },
-);
+const progress = Workflow.watch({
+  repo: "owner/repo",
+  runId: 123,
+  interval: 3,
+});
 ```
 
-Workflow operations require `repo` and accept core options as a final argument.
-Lists default to at most 20 runs, with branch, commit, workflow and status filters.
-Run data uses gh's camelCase JSON fields, including `databaseId` and `attempt`.
-Log retrieval supports an explicit attempt and job, and returns buffered text.
-Invalid selectors and numeric options fail with `GhInvalidOptionsError`.
+Workflow operations require `repo`. Lists default to at most 20 runs, with
+branch, commit, workflow and status filters. A run has `databaseId`, `attempt`,
+`headBranch`, `headSha`, `status`, `conclusion`, `url`, `workflowName`, `name`
+and `event`. `Workflow.logs` returns buffered text and supports an explicit
+attempt and job.
 
-`Workflow.watch` emits core stdout/stderr chunks using
-`gh run watch --compact --exit-status`. It defaults to a three-second refresh
-interval, fails when the run fails and inherits the core timeout. It requires a
-gh version with `--compact` support; gh watch does not support fine-grained PATs.
-Use REST page schemas through `Api` when a consumer needs snake_case fields,
-page envelopes or attempt-specific jobs.
+`Workflow.watch` is a `Stream` of `Run`: it views the run every `interval`
+seconds (three by default) and emits each poll until the run completes. Use REST
+page schemas through `Api` when a consumer needs snake_case fields, page
+envelopes or attempt-specific jobs.
 
 `Workflow.jobs` returns a run's jobs and steps. `Workflow.dispatch` starts a
-`workflow_dispatch` run with an optional ref and string inputs,
-`Workflow.rerun` reruns a run, only its failed jobs (`failedOnly`) or one `job`,
-and `Workflow.open` opens a run in the browser.
-
-`Workflow.cancel` (with `force`), `Workflow.remove` and `Workflow.download`
-(into a `directory`, by artifact `names` or `patterns`) manage a run.
-`Workflow.listWorkflows` (JSON, `all` includes disabled), `Workflow.viewWorkflow`
-(text, or YAML with `yaml`), `Workflow.enable` and `Workflow.disable` manage
-workflows by file name, name or ID.
+`workflow_dispatch` run with an optional ref and string inputs, and
+`Workflow.rerun` reruns a run, only its failed jobs (`failedOnly`) or one `job`.
+`Workflow.cancel` (with `force`) and `Workflow.remove` manage a run.
+`Workflow.listWorkflows`, `viewWorkflow`, `enable` and `disable` manage
+workflows by file name, name or ID. `Workflow.open` and `Workflow.download` are
+on the [`/cli` subpath](#the-cli-subpath).
 
 ### Caches, secrets and variables
 
@@ -461,17 +392,16 @@ import { Cache, Secret, Variable } from "@timmo001/effect-gh";
 const caches = Cache.list({ repo: "owner/repo", key: "node-" });
 const removed = Cache.remove({ repo: "owner/repo", all: true });
 const secrets = Secret.list({ organization: "acme" });
-const stored = Secret.set({ repo: "owner/repo", name: "TOKEN", value });
-const vars = Variable.list({ environment: "prod" });
+const vars = Variable.list({ repo: "owner/repo", environment: "prod" });
 const mode = Variable.get({ repo: "owner/repo", name: "MODE" });
 ```
 
 `Cache.remove` takes an `id`, a `key` (with `ref`) or `all`. `Secret` and
-`Variable` act on the repository by default, or an `environment`, an
-`organization` (with `visibility` and `repos`) and, for secrets, the `user`
-or an `app`. Values are sent through stdin, never as arguments, and secret
-lists return names only. All three have `list`, `set` and `remove` as
-applicable; the repo is optional and defaults to the working directory's.
+`Variable` act on a `repo` (with an `environment` for an environment's), an
+`organization` or, for secrets, the `user`. Secret lists return names only, and `Secret.publicKey`
+returns the key for encrypting a value. Setting a secret needs local encryption,
+so `Secret.set` is on the [`/cli` subpath](#the-cli-subpath); `Variable.set` is
+here.
 
 ## Reviews, comments and discussions
 
@@ -495,31 +425,26 @@ const comments = Comment.list({ repo: "owner/repo", number: 42 });
 const discussions = Discussion.list({ repo: "owner/repo", limit: 10 });
 ```
 
-- `Review.list` returns every review with its body, state, author and
-  `submittedAt` (null while pending). `Review.threads` returns every review
+- `Review.list` returns every review. `Review.threads` returns every review
   thread with resolution, outdated state, path, line and its first 100
   comments; `unresolvedOnly` drops resolved threads. `Review.reply`,
   `Review.resolve` and `Review.unresolve` take a thread's node ID.
-  `Review.submit` posts an `APPROVE`, `REQUEST_CHANGES` or `COMMENT` review
-  with inline comments; `side` defaults to `RIGHT` and `startLine` makes a
-  multi-line comment.
+  `Review.submit` posts an `APPROVE`, `REQUEST_CHANGES` or `COMMENT` review with
+  inline comments.
 - `Comment.list` returns a pull request's or issue's conversation comments.
   `Comment.edit` and `Comment.remove` take a comment's numeric ID, with
   `kind: "review"` for inline review comments.
-- `Discussion.view`, `list` (open by default, at most 30), `comments` (with
-  their first 100 replies), `comment` and `reply` (to a top-level comment's
-  node ID) use GraphQL. `Discussion.create` and `edit` run the preview
-  `gh discussion` commands non-interactively.
+- `Discussion.view`, `list`, `comments`, `comment`, `reply`, `create` and `edit`
+  use GraphQL.
 
-Selectors are validated before spawning and fail with `GhInvalidOptionsError`.
 Mutations never retry.
 
 ## GraphQL
 
-`Graphql.query(document, variables, schema, options?)` posts through
-`gh api graphql` and decodes `data` with the schema. A response with `errors`
-fails with `GraphqlResponseError`, carrying each error's message, type and
-path. Pass `hostname` in the options for GitHub Enterprise Server.
+`Graphql.query(document, variables, schema, options?)` posts through the
+`GitHub` service and decodes `data` with the schema. A response with `errors`
+fails with `GitHubGraphQLError`, carrying each error's message, type and path.
+Pass `hostname` in the options for GitHub Enterprise Server.
 
 `Graphql.operations(document)` parses a document with the `graphql` package,
 without running it, and returns each operation's kind (`query`, `mutation` or
@@ -530,168 +455,126 @@ fragments expanded. Use it to tell reads from writes. Invalid syntax fails with
 ## Attachments
 
 `Attachment.upload({ repository, path, contentType? })` uploads a file the way
-the web editor does and returns its URL for Markdown. It works for review
-bodies, inline comments and discussions, which `--attach` can't reach, and
-without write access to the repository. The content type is inferred from the
-extension unless given. Private repositories fail with
-`AttachmentPrivateRepositoryError`, because their assets 404 for anyone
-without access. Assets 404 until they are used in a post. github.com only.
+the web editor does and returns its URL for Markdown. `GitHub.upload` is the
+lower-level call it uses, taking the repository ID.
 
-## Auth, extensions, labels, releases and search
+Text writes that take `attachments` (`Issue.create`, `edit` and `comment`,
+`PullRequest.create`, `edit` and `comment`, `Discussion.create` and `edit`,
+and `IssueArtifact.edit`) upload each file as `<file>` or `<file>#<alt text>`,
+swap its local path in the text for the URL, and append any file the text
+doesn't reference. The content type is inferred from the extension unless given.
+`Attachment.attach`, `attachOne`, `markdownLink` and `contentType` are the
+pieces.
 
-- `Auth.status(hostname?)` and `Auth.hasToken(hostname?)` return booleans.
-  `hasToken` drains the token without keeping it. `Auth.scopes(hostname?)`
-  returns the classic OAuth scopes from the `x-oauth-scopes` header, or `None`
-  for fine-grained tokens.
-  `Auth.login({ token })` logs in with `--with-token`, sending the token on
-  stdin. `Auth.logout`, `Auth.setupGit` and `Auth.switchAccount` take
-  `hostname` and `user`. From gh 2.106.0 `Auth.logout` also revokes the GitHub
-  CLI token; pass `noRevoke` to only remove it locally. `Auth.refresh` adds,
-  removes or resets scopes and runs on the terminal.
-- `Config.get`, `Config.set` (both with `host`), `Config.list` (parsed into
-  `key` and `value`) and `Config.clearCache` cover gh's settings.
-- `Alias.list` returns gh's YAML text. `Alias.set` sends the expansion on
-  stdin, `Alias.remove` takes a `name` or `{ all: true }`, and
-  `Alias.importAliases` takes a `file` or `yaml` text.
-- `Gist.create` takes `files` or `content` and returns the URL. `Gist.list`
-  parses the table, `Gist.view` returns raw content, `Gist.viewFiles` the file
-  names. `Gist.edit`, `Gist.rename`, `Gist.remove` and `Gist.clone` cover the
-  rest.
-- `SshKey` and `GpgKey` have `add` (a `keyFile` or `key` text), `remove`
-  without a prompt, and `list`, which returns gh's text.
-- `Org.list` returns the logins of your organizations. `Status.get` returns
-  gh's status report text.
-- `Extension.list` parses `gh extension list` into name, repository and version.
-  `Extension.install`, `Extension.remove`, `Extension.upgrade` (one by name)
-  and `Extension.upgradeAll` accept `{ interactive: true }`; the upgrades take
-  `force` to include pinned extensions. `Extension.checkUpgrades` runs the
-  upgrade as a dry run and returns each extension's `status` (`upgraded`,
-  `current`, `pinned`, `local` or `failed`) with its `from` and `to` versions,
-  keeping a failed check as a `failed` entry. `Extension.parseUpgrades` reads
-  the same from a real upgrade's output, or `GhCommandError.stdout` after one
-  failed.
-- `Label.list` (with `search`) decodes name, colour and description.
-  `Label.create` (with `force` to update), `Label.edit` (with `newName` to
-  rename in place), `Label.remove` and `Label.clone` (with `force` to
-  overwrite) cover the rest.
-- `Release.view` decodes selected fields, `Release.exists` checks a tag, and
-  `create`, `edit`, `upload` and `download` cover publishing.
-  `Release.list` returns tag, name, draft, prerelease, latest and immutable
-  flags and times, with `limit`, `excludeDrafts`, `excludePrereleases` and
-  `order`. `Release.remove` deletes a release (and its tag with `cleanupTag`)
-  and `Release.removeAsset` one asset, both without a prompt.
-- `Search.code` returns matching paths with their repositories.
-  `Search.commits`, `issues`, `prs` and `repos` decode a fixed set of fields
-  and take the main filters, with `query` after `--`.
-- `Release.verify` and `Release.verifyAsset` check a release's attestation,
-  failing when it doesn't verify.
-- `Attestation.download` writes `sha256-<digest>.jsonl` into `cwd`.
-  `Attestation.verify` takes an `owner` or `repo` and decodes each attestation
-  and verification result. `Attestation.trustedRoot` returns the JSON lines.
-- `Extension.search` decodes repositories, `Extension.exec` returns an
-  extension's stdout and `Extension.create` scaffolds one.
-- `AgentTask.create` (a `description` or `file`), `list` and `view` cover the
-  preview `gh agent-task` commands.
-- `Skill.list` and `search` decode their JSON. `Skill.install` needs the
-  `skill` named or `all` set, plus `agent` and `scope`, and overwrites
-  installed skills only with `force`.
-  `Skill.update`, `preview` and `publish` return gh's text; `update` checks
-  every skill unless `skills` is given.
-- `Cli.version` returns the installed gh version.
+Private repositories fail with `AttachmentPrivateRepositoryError`, because their
+assets 404 for anyone without access. Assets 404 until they are used in a post.
+A 404 from the upload means the token can't write to the repository. Uploads go
+to `uploads.github.com`, never retry, and fail with `GitHubFileError` when the
+file can't be read.
 
-## Stacked pull requests
+## Other modules
 
-`Stack` wraps every command of the
-[gh-stack](https://github.com/github/gh-stack) extension, `gh stack`. Install
-it with `Extension.install("github/gh-stack")`. Commands act on the stack of
-the branch checked out in `cwd`.
+- `Label`: `list`, `create`, `edit`, `remove` and `clone`.
+- `Release`: `view`, `exists`, `list`, `create`, `edit`, `remove` and
+  `removeAsset`. Uploading, downloading and verifying assets are on the
+  [`/cli` subpath](#the-cli-subpath).
+- `Search`: `code`, `commits`, `issues`, `prs` and `repos`.
+- `Gist`: `create` and `edit` take file contents, not paths. `list`, `view`,
+  `viewFiles`, `rename` and `remove` cover the rest.
+- `SshKey` and `GpgKey`: `add` (the key text), `remove` and a structured `list`.
+- `Org.list` returns the logins of your organisations.
+- `Project` decodes Projects v2 through GraphQL: `view`, `list`, `create`,
+  `copy`, `edit`, `close`, `remove`, `markTemplate`, `link`, `unlink`, the
+  `field*` operations and the `item*` operations.
+- `Fields` holds the field schemas the typed reads select.
+
+## The `/cli` subpath
+
+Everything that needs the `gh` executable, git or the local file system lives in
+`@timmo001/effect-gh/cli`. It has its own `Gh` service and `layer`, which need a
+consumer-provided `ChildProcessSpawner`, and its own errors: `GhCommandError`,
+`GhPlatformError`, `GhTimeoutError`, `GhOutputLimitError`, `GhDecodeError` and
+`GhInvalidOptionsError`, with the union `GhError`.
 
 ```ts
-import { Stack } from "@timmo001/effect-gh";
-import { Effect } from "effect";
+import { NodeServices } from "@effect/platform-node";
+import { Effect, Layer } from "effect";
+import { Gh, Stack, layer } from "@timmo001/effect-gh/cli";
 
-const options = { cwd: "/path/to/checkout" };
+const ghLayer = layer({ timeout: "30 seconds" }).pipe(
+  Layer.provide(NodeServices.layer),
+);
 
-const program = Effect.gen(function* () {
-  yield* Stack.init(["auth"], {}, options);
-  // ...commit...
-  yield* Stack.add(
-    { branch: "api", commit: { message: "Add routes", stage: "all" } },
-    options,
-  );
-  yield* Stack.submit({ open: true }, options);
-
-  const stack = yield* Stack.view(options);
-  const synced = yield* Stack.sync({ prune: true }, options);
-});
+const program = Stack.view({ cwd: "/path/to/checkout" }).pipe(
+  Effect.provide(ghLayer),
+);
 ```
 
-- `Stack.view` decodes `gh stack view --json`: the trunk, the current branch
-  and each branch bottom first, with its pull request number, URL and state.
-- `Stack.init` (branches bottom first, with `base`), `add` (a `branch`, a
-  `commit`, or both; `stage` adds `--all` or `--update`), `unstack` (a `stack`
-  number, `local`), `link` (`items` bottom first, onto an existing `stack`) and
-  `alias` cover the stack itself.
-- `Stack.submit` uses generated titles and opens drafts unless `open`.
-  `submit`, `push`, `sync` and `link` take `remote` and `atomic`; `atomic: true`
-  overrides `GH_STACK_NO_ATOMIC`.
-- `Stack.sync` returns `stack`, `branches` (no stack on GitHub to update yet) or
-  `diverged`, which gh-stack reports with a zero exit and no changes.
-  `Stack.parseSync` reads the same from its stderr.
-- `Stack.rebase` takes `branch`, `scope` (`downstack` or `upstack`),
-  `trunk: false`, `remote` and `committerDateIsAuthorDate`; `sync` and `rebase`
-  take `acceptBaseChange`. `continueRebase` and `abortRebase` follow a
-  conflict.
-- `Stack.merge` merges without asking, the whole stack or up to a `target`
-  pull request (or a stack by number), with an optional `method`.
-- `Stack.checkout` takes a stack number, pull request number or URL, or
-  branch. `Stack.navigate` moves `up` or `down` (by `count`), or to the `top`,
-  `bottom` or `trunk`. `checkoutPath` and `navigatePath` return the worktree
-  holding the target branch instead of moving a branch checked out elsewhere.
-- `Stack.modify`, `switchBranch` and `checkout(undefined)` only work on the
-  terminal and run there; `submit` and `merge` take `{ interactive: true }` for
-  gh-stack's editor and wizard. `continueModify` and `abortModify` recover an
-  interrupted `modify`. `Stack.feedback` opens gh-stack's feedback form, and
-  `Stack.version` returns its version.
-- `Stack.exitReason(error)` names a `GhCommandError`'s gh-stack exit code:
-  `not-in-stack`, `conflict`, `api-failure`, `invalid-arguments`,
-  `disambiguation-required`, `rebase-in-progress`, `stack-locked`,
-  `stacks-unavailable` or `modify-recovery-required`, or `undefined` for a
-  generic failure.
+`Gh` has `execute`, `json`, `stream` and `interactive`, and `GhOptions` accepts
+`executable`, `cwd`, `env`, `stdin`, `timeout` and `maxOutputBytes`. It keeps
+the CLI's own `retryTransient`, `isTransient`, `isRateLimited`, `httpStatus` and
+`defaultRetrySchedule` for `GhError`.
 
-## Projects and codespaces
-
-- `Project.view`, `list` (with `owner`, `limit`, `closed`), `create`, `copy`,
-  `edit`, `close` (with `undo` to reopen), `remove` and `markTemplate` decode
-  gh's `--format json` project. Pass `{ number, owner }`, where `owner` is a
-  login or `@me`. `Project.link` and `unlink` take a `repo` or `team`.
-- `Project.fieldList`, `fieldCreate` and `fieldDelete` decode fields and their
-  single select options. `Project.itemList` (with `query` and `limit`),
-  `itemAdd`, `itemCreate`, `itemArchive` (with `undo`), `itemDelete` and
-  `itemEdit` cover items. `itemEdit` selects by `number`, `url` and `field`, or
-  by node IDs, and sets one value or `clear`s it. `itemList` decodes each
-  item's `content` but leaves its field values undecoded.
-- `Codespace.list` and `Codespace.view` decode selected fields, and
-  `Codespace.ports` lists forwarded ports. Operations name a codespace with
-  `{ codespace }`.
-- `Codespace.create` returns the new name, and `edit`, `stop`, `rebuild`
-  (with `full`), `cp` and `portsVisibility` return nothing. `Codespace.logs`
-  returns the log text. `Codespace.remove` deletes by `codespace`, `all`, `days`
-  or `repo`; codespaces with unsaved changes need `force`.
-
-## Commands left out on purpose
+| Module            | Contents                                                                            |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `Auth`            | `status`, `hasToken`, `login`, `logout`, `refresh`, `setupGit`, `switchAccount`     |
+| `Version`         | `version`, the installed gh version                                                 |
+| `Config`, `Alias` | gh's settings and aliases                                                           |
+| `Extension`       | List, install, remove, upgrade, search, exec and create extensions                  |
+| `Stack`           | The [gh-stack](https://github.com/github/gh-stack) extension: stacked pull requests |
+| `Status`          | gh's status report                                                                  |
+| `Skill`           | The `gh skill` commands                                                             |
+| `AgentTask`       | The preview `gh agent-task` commands                                                |
+| `Attestation`     | Download and verify attestations                                                    |
+| `Codespace`       | Codespaces                                                                          |
+| `Repository`      | `clone`, `cloneInteractive`, `browse`, `setDefault`, `unsetDefault`, `viewDefault`  |
+| `PullRequest`     | `checkout`                                                                          |
+| `Workflow`        | `open`, `download`                                                                  |
+| `Release`         | `upload`, `download`, `verify`, `verifyAsset`                                       |
+| `Gist`            | `clone`                                                                             |
+| `Secret`          | `set`                                                                               |
+| `IssueArtifact`   | `download`, `parseResults`                                                          |
 
 These gh commands only make sense on a terminal or in a browser, so the SDK
 doesn't wrap them: `browse`, `completion`, `copilot`, `licenses`, `preview`,
 `extension browse`, the interactive `auth login` (use `Auth.login` with a
-token), `codespace ssh`, `code`, `jupyter` and `ports forward`, and
-`workflow view --web`. Use `Gh.interactive` to run one on the terminal.
+token), `codespace ssh`, `code`, `jupyter` and `ports forward`. Use
+`Gh.interactive` to run one on the terminal.
+
+## Migrating from 0.x
+
+0.x wrapped the `gh` executable; 1.0 talks to the API with a token.
+
+- `Gh`, `GhOptions` and the `Gh*` errors are no longer in the main entry. Provide
+  `GitHub` through `layer`, `Auth.layerFromEnv` or `Auth.layerFromGhCli`
+  instead, and handle `GitHubError`. They remain on `@timmo001/effect-gh/cli`.
+- The per-call `options` argument is gone. Set `timeout` and `userAgent` on the
+  layer, and use `GitHub.retryTransient` for retries.
+- `Gh.retryTransient` retries `GhError`. Use `GitHub.retryTransient` for
+  `GitHubError`, which also waits out rate limits.
+- `repo` is required wherever 0.x fell back to the working directory, such as
+  `Repository.view`, `Issue.list` and `Secret.list`.
+- Pull request selectors are numbers or URLs. Branch names no longer work.
+- `GpgKey`, `SshKey`, `Ruleset` and `Template` return structured values instead
+  of gh's text.
+- `Workflow.watch` is a `Stream` of `Run` rather than stdout chunks. It no
+  longer needs `--compact` support or fails when the run does.
+- `Gist.create` and `Gist.edit` take file contents, not paths.
+- `IssueArtifact` bodies are text only: `sources` and `bodyFile` are gone.
+- `Api.pages` follows `Link` headers instead of `--paginate --slurp`, and
+  `Api.raw` returns the status, headers and body text instead of stdout and an
+  exit code.
+- `Cli.version`, `Auth` (other than `scopes`), `Config`, `Alias`, `Stack`,
+  `Status`, `Extension`, `AgentTask`, `Attestation`, `Codespace`, `Skill`,
+  `Repository.clone` and friends, `PullRequest.checkout`, `Workflow.open` and
+  `download`, `Release.upload`, `download` and the verifiers, `Gist.clone`,
+  `Secret.set` and `IssueArtifact.download` moved to the cli subpath.
 
 ## Consumer examples
 
 - [Notifications](https://github.com/timmo001/effect-gh/blob/main/examples/notifications.ts): nullable notification fields,
   single-page counts, mark-read/done and subscription requests with empty
-  responses, plus consumer-side NodeServices composition.
+  responses, and building the layer from a token.
 - [Workflow runs](https://github.com/timmo001/effect-gh/blob/main/examples/workflow-runs.ts): REST page envelopes, branch and SHA
   filtering, retained run attempts, attempt-specific jobs and failed logs.
 
@@ -700,6 +583,20 @@ and Herdr Workflow Watch contracts. They preserve the data needed by those
 consumers; filtering policy, reconciliation, completeness checks and runtime
 ownership stay with the application. They are migration references, not drop-in
 replacements for either existing service.
+
+## Agent skill
+
+[The effect-gh skill](https://github.com/timmo001/effect-gh/blob/main/skills/effect-gh/SKILL.md)
+guides Effect integrations towards the package and its current documentation.
+It follows the [Agent Skills specification](https://agentskills.io/specification).
+Install it with:
+
+```sh
+npx skills add timmo001/effect-gh
+```
+
+Or import the complete `skills/effect-gh/` directory unchanged into your skill
+collection; it has no client-specific configuration or local path dependencies.
 
 ## Development
 
