@@ -29,7 +29,8 @@ Or import the complete `skills/effect-gh/` directory unchanged into your skill c
       "options": {
         "bot": {
           "login": "example-bot",
-          "tokenCommand": ["op", "read", "op://Vault/Item/credential"]
+          "tokenCommand": ["op", "read", "op://Vault/Item/credential"],
+          "uploadRepository": "example-bot/attachments"
         }
       }
     }
@@ -40,7 +41,7 @@ Or import the complete `skills/effect-gh/` directory unchanged into your skill c
 - `tokenCommand` prints the bot's token. It runs without a shell on every bot call, so a password manager that asks before handing out a secret asks each time. Its output never appears in errors.
 - Before posting, the tool checks that the token belongs to `login`.
 - Posts as the bot ask through the `gh.bot` permission rather than `gh.write`, so rules that allow `gh.write` don't cover them. To make sure they always ask, add `{ "action": "gh.bot *", "resource": "*", "effect": "ask" }` to `permissions`.
-- Attachments aren't supported as the bot yet: the bot usually can't upload to the repository it posts in.
+- `uploadRepository` is optional: a public repository the bot can write to, such as one it owns. GitHub only takes an upload against a repository the token can write to, and the bot usually can't write to the one it posts in, so its attachments upload against this one instead. It only has to exist; nothing is committed to it. A call's own `uploadRepository` takes precedence, and without either the bot needs to be able to push to the repository it posts in.
 
 ## Docs for agents
 

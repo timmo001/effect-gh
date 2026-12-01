@@ -299,7 +299,7 @@ const readTextFiles = (
 /** The `as` input of tools that can post as the bot. */
 const asBot = Schema.optionalKey(Schema.Literals(["bot"])).annotate({
   description:
-    "Post as the bot account set up in the plugin's options, instead of you. Only when the user asks for the post to come from the bot; leave it out otherwise. Not with attachments",
+    "Post as the bot account set up in the plugin's options, instead of you. Only when the user asks for the post to come from the bot; leave it out otherwise. Its attachments upload as the bot against the bot's uploadRepository from the plugin's options, unless the call gives one",
 });
 
 /** The bot's settings for a call with `as: "bot"`, or why it can't post as the bot. */
@@ -362,14 +362,21 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
           return { raw: given, settings: undefined };
 
         const settings = yield* botSettings(bot);
+        const raw = Struct.omit(given, ["as"]);
 
-        if (Array.isArray(given.attachments) && given.attachments.length > 0)
-          return yield* new Tool.Error({
-            message:
-              "Attachments aren't supported as the bot yet: post them as you, or link to files instead",
-          });
+        // The bot can't write to most repositories it posts in, so its uploads go to its own
+        const upload =
+          Array.isArray(given.attachments) &&
+          given.attachments.length > 0 &&
+          given.uploadRepository === undefined
+            ? settings.uploadRepository
+            : undefined;
 
-        return { raw: Struct.omit(given, ["as"]), settings };
+        return {
+          raw:
+            upload === undefined ? raw : { ...raw, uploadRepository: upload },
+          settings,
+        };
       }).pipe(
         Effect.flatMap(({ raw, settings }) =>
           readTextFiles(raw, text.names, directory).pipe(

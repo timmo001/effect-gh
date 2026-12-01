@@ -20,6 +20,13 @@ export const BotSettings = Schema.Struct({
   login: Schema.NonEmptyString,
   /** The command that prints the bot's token, run without a shell on each bot call. */
   tokenCommand: Schema.NonEmptyArray(Schema.String),
+  /**
+   * A public OWNER/REPO the bot can write to, which its attachments upload
+   * against whatever repository it posts in, as it can't write to most of them.
+   */
+  uploadRepository: Schema.optionalKey(
+    Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/)),
+  ),
 });
 
 export interface BotSettings extends Schema.Schema.Type<typeof BotSettings> {}
