@@ -7,11 +7,13 @@
 import { resolve } from "node:path";
 import { Plugin } from "@opencode/plugin/effect";
 import { Tool } from "@opencode/schema/tool";
-import { Effect, Option, Schema } from "effect";
+import { Effect, Option, Result, Schema } from "effect";
+import { type BotConfig, PluginOptions } from "./bot";
 import { description, tools } from "./gh";
 import { shellNudge } from "./shell-nudge";
 import {
   type ClientTool,
+  type PreparedCall,
   strictToolInput,
   ToolInput,
   type ToolAccess,
@@ -31,11 +33,19 @@ const decodeShellInput = Schema.decodeUnknownOption(ShellInput);
 
 const toolNames: ReadonlySet<string> = new Set(tools.map((tool) => tool.name));
 
+const decodeOptions = Schema.decodeUnknownResult(PluginOptions);
+
 export default Plugin.define({
   id: "effect-gh",
   effect: (context) =>
     Effect.gen(function* () {
       if (Bun.which("gh") === null) return;
+
+      // Invalid options don't stop the plugin; only calls as the bot fail, saying why
+      const bot: BotConfig = decodeOptions(context.options).pipe(
+        Result.map((options) => options.bot),
+        Result.mapError((error) => error.message),
+      );
 
       const sessionDirectory = (sessionID: Tool.Context["sessionID"]) =>
         context.session.get({ sessionID }).pipe(
@@ -52,8 +62,10 @@ export default Plugin.define({
       // OpenCode's prompt only shows the action for plugin permissions, so
       // the action names the tool and what it acts on; rules match it with
       // `gh.write *`.
+      // Posts as the bot ask through gh.bot, so rules that allow gh.write don't cover them.
       const assertWrite = (
         access: ToolAccess,
+        actor: PreparedCall["actor"],
         call: Tool.Context,
         target: string,
         command: string,
@@ -65,7 +77,7 @@ export default Plugin.define({
         return context.permission.assert({
           sessionID: call.sessionID,
           agent: call.agent,
-          action: `${namespace}.write ${target}`,
+          action: `${namespace}.${actor === "bot" ? "bot" : "write"} ${target}`,
           resources: [resource],
           save: [resource],
           metadata: { command },
@@ -79,6 +91,7 @@ export default Plugin.define({
             const prepared = yield* tool.prepare(
               input,
               yield* sessionDirectory(call.sessionID),
+              bot,
             );
 
             const target =
@@ -88,6 +101,7 @@ export default Plugin.define({
 
             yield* assertWrite(
               prepared.access ?? tool.access,
+              prepared.actor,
               call,
               target,
               prepared.summary,

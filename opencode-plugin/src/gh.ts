@@ -67,12 +67,14 @@ import {
   Match,
   Option,
   Predicate,
+  Result,
   Schedule,
   Schema,
   SchemaAST,
   Struct,
 } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { assertBot, type BotConfig, botLayer } from "./bot";
 import {
   type ClientTool,
   plain,
@@ -294,6 +296,32 @@ const readTextFiles = (
     ]);
   }).pipe(Effect.provide(NodeServices.layer));
 
+/** The `as` input of tools that can post as the bot. */
+const asBot = Schema.optionalKey(Schema.Literals(["bot"])).annotate({
+  description:
+    "Post as the bot account set up in the plugin's options, instead of you. Not with attachments",
+});
+
+/** The bot's settings for a call with `as: "bot"`, or why it can't post as the bot. */
+const botSettings = (bot: BotConfig) =>
+  Result.match(bot, {
+    onFailure: (problem) =>
+      Effect.fail(
+        new Tool.Error({
+          message: `The effect-gh plugin's bot options are invalid: ${problem}`,
+        }),
+      ),
+    onSuccess: (settings) =>
+      settings === undefined
+        ? Effect.fail(
+            new Tool.Error({
+              message:
+                "No bot is set up: add bot { login, tokenCommand } to the effect-gh plugin's options",
+            }),
+          )
+        : Effect.succeed(settings),
+  });
+
 /** Define a gh tool, resolving its repository before the permission check so the prompt can name it. */
 const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
   readonly name: string;
@@ -302,6 +330,8 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
   readonly pinned?: boolean;
   readonly timeout?: Duration.Input;
   readonly repo?: RepoMode;
+  /** The tool takes `as: "bot"` to post as the bot from the plugin's options. */
+  readonly bot?: true;
   readonly input: S;
   /** The call's access and resource, for tools that read or write depending on their input. */
   readonly classify?: (
@@ -322,69 +352,105 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
     access: tool.access,
     pinned: tool.pinned ?? false,
     timeout: tool.timeout ?? "2 minutes",
-    input: text.input,
-    prepare: (raw, directory) =>
-      readTextFiles(raw, text.names, directory).pipe(
-        Effect.flatMap((input) =>
-          Schema.decodeUnknownEffect(tool.input)(input, strictInput).pipe(
-            Effect.mapError(
-              (error) =>
-                new Tool.Error({
-                  message: `Invalid input for ${tool.name}: ${error.message}`,
-                }),
-            ),
-            Effect.flatMap((decoded: S["Type"]) =>
-              Effect.gen(function* () {
-                const given = Option.getOrUndefined(
-                  Option.map(
-                    Schema.decodeUnknownOption(WithRepository)(decoded),
-                    (input) => input.repo,
-                  ),
-                );
+    input:
+      tool.bot === true
+        ? Schema.Struct({ ...text.input.fields, as: asBot })
+        : text.input,
+    prepare: (given, directory, bot) =>
+      Effect.gen(function* () {
+        if (tool.bot !== true || given.as === undefined)
+          return { raw: given, settings: undefined };
 
-                const mode = tool.repo ?? "resolve";
+        const settings = yield* botSettings(bot);
 
-                const repo =
-                  mode === "none"
-                    ? ""
-                    : (given ??
-                      (mode === "resolve"
-                        ? yield* currentRepository(directory)
-                        : yield* currentRepository(directory).pipe(
-                            Effect.orElseSucceed(() => ""),
-                          )));
+        if (Array.isArray(given.attachments) && given.attachments.length > 0)
+          return yield* new Tool.Error({
+            message:
+              "Attachments aren't supported as the bot yet: post them as you, or link to files instead",
+          });
 
-                const classified =
-                  tool.classify === undefined
-                    ? undefined
-                    : yield* tool.classify(decoded);
-
-                return {
-                  access: classified?.access,
-                  resource:
-                    classified?.resource ??
-                    (tool.resource === undefined
-                      ? repo || undefined
-                      : tool.resource(decoded, repo)),
-                  summary: `${tool.name}${repo ? ` ${repo}` : ""}\n${preview(input)}`,
-                  run: tool.run(decoded, { cwd: directory, repo }).pipe(
-                    Effect.map((output) =>
-                      output === undefined ? { ok: true } : plain(output),
-                    ),
-                    Effect.provide(ghLayer),
-                    Effect.mapError(toGhError),
-                    Effect.timeoutOrElse({
-                      duration: tool.timeout ?? "2 minutes",
-                      orElse: () =>
-                        Effect.fail(
-                          new Tool.Error({
-                            message: `${tool.name} timed out`,
-                          }),
-                        ),
+        return { raw: Struct.omit(given, ["as"]), settings };
+      }).pipe(
+        Effect.flatMap(({ raw, settings }) =>
+          readTextFiles(raw, text.names, directory).pipe(
+            Effect.flatMap((input) =>
+              Schema.decodeUnknownEffect(tool.input)(input, strictInput).pipe(
+                Effect.mapError(
+                  (error) =>
+                    new Tool.Error({
+                      message: `Invalid input for ${tool.name}: ${error.message}`,
                     }),
-                  ),
-                } satisfies PreparedCall;
-              }).pipe(Effect.provide(cliLayer), Effect.mapError(toGhError)),
+                ),
+                Effect.flatMap((decoded: S["Type"]) =>
+                  Effect.gen(function* () {
+                    const given = Option.getOrUndefined(
+                      Option.map(
+                        Schema.decodeUnknownOption(WithRepository)(decoded),
+                        (input) => input.repo,
+                      ),
+                    );
+
+                    const mode = tool.repo ?? "resolve";
+
+                    const repo =
+                      mode === "none"
+                        ? ""
+                        : (given ??
+                          (mode === "resolve"
+                            ? yield* currentRepository(directory)
+                            : yield* currentRepository(directory).pipe(
+                                Effect.orElseSucceed(() => ""),
+                              )));
+
+                    const classified =
+                      tool.classify === undefined
+                        ? undefined
+                        : yield* tool.classify(decoded);
+
+                    const call = { cwd: directory, repo };
+
+                    // Only the write itself runs as the bot; finding the repository above only reads
+                    const run =
+                      settings === undefined
+                        ? tool
+                            .run(decoded, call)
+                            .pipe(
+                              Effect.provide(ghLayer),
+                              Effect.mapError(toGhError),
+                            )
+                        : assertBot(settings).pipe(
+                            Effect.andThen(tool.run(decoded, call)),
+                            Effect.provide(botLayer(settings)),
+                            Effect.mapError(toGhError),
+                          );
+
+                    return {
+                      access: classified?.access,
+                      actor: settings === undefined ? undefined : "bot",
+                      resource:
+                        classified?.resource ??
+                        (tool.resource === undefined
+                          ? repo || undefined
+                          : tool.resource(decoded, repo)),
+                      summary: `${tool.name}${repo ? ` ${repo}` : ""}${settings === undefined ? "" : ` as ${settings.login}`}\n${preview(input)}`,
+                      run: run.pipe(
+                        Effect.map((output) =>
+                          output === undefined ? { ok: true } : plain(output),
+                        ),
+                        Effect.timeoutOrElse({
+                          duration: tool.timeout ?? "2 minutes",
+                          orElse: () =>
+                            Effect.fail(
+                              new Tool.Error({
+                                message: `${tool.name} timed out`,
+                              }),
+                            ),
+                        }),
+                      ),
+                    } satisfies PreparedCall;
+                  }).pipe(Effect.provide(cliLayer), Effect.mapError(toGhError)),
+                ),
+              ),
             ),
           ),
         ),
@@ -1396,7 +1462,7 @@ const stackTools: readonly ClientTool[] = [
 
 /** The namespace's description in the Code Mode catalogue. */
 export const description =
-  "GitHub through the gh CLI: repositories (create, edit, fork, delete, read files), pull requests and their reviews, review threads and comments, stacked pull requests through the gh-stack extension (stack_*), issues, discussions, labels, releases, Actions runs, secrets, variables and caches, and search. Read-only tools cover projects, codespaces, gists, SSH, GPG and deploy keys, rulesets, autolinks, agent tasks, skills, gh's config and aliases, organisations, your status and gitignore and licence templates. `repo` defaults to the session directory's repository. Text writes take `attachments` ([{ path, alt }]), uploaded and swapped in for their local paths, including in reviews, inline review comments and discussions. Prefer the typed tools; `api` (REST) and `graphql` are the escape hatches, and run without asking for GET and HEAD requests and query-only documents. To wait for an Actions run outside a pull request, start `gh.run_watch` ({ repo, runId }) with jobs.start; use dot.pr_watch for pull requests.";
+  "GitHub through the gh CLI: repositories (create, edit, fork, delete, read files), pull requests and their reviews, review threads and comments, stacked pull requests through the gh-stack extension (stack_*), issues, discussions, labels, releases, Actions runs, secrets, variables and caches, and search. Read-only tools cover projects, codespaces, gists, SSH, GPG and deploy keys, rulesets, autolinks, agent tasks, skills, gh's config and aliases, organisations, your status and gitignore and licence templates. `repo` defaults to the session directory's repository. Text writes take `attachments` ([{ path, alt }]), uploaded and swapped in for their local paths, including in reviews, inline review comments and discussions. With a bot set up in the plugin's options, comments, review thread replies, reviews and comment edits take `as: \"bot\"` to post as it instead of you, asking through the gh.bot permission. Prefer the typed tools; `api` (REST) and `graphql` are the escape hatches, and run without asking for GET and HEAD requests and query-only documents. To wait for an Actions run outside a pull request, start `gh.run_watch` ({ repo, runId }) with jobs.start; use dot.pr_watch for pull requests.";
 
 /** GitHub through the effect-gh SDK, run in the session directory. */
 export const tools: readonly ClientTool[] = [
@@ -2332,6 +2398,7 @@ export const tools: readonly ClientTool[] = [
     description:
       "Comment on a pull request's conversation and return the comment's ID and URL.",
     access: "write",
+    bot: true,
     input: Schema.Struct({
       repo,
       number: number("pull request"),
@@ -2354,6 +2421,7 @@ export const tools: readonly ClientTool[] = [
     description:
       "Submit a review on the head commit you read: approve, request changes or comment, with optional inline comments. Fails if the branch has moved.",
     access: "write",
+    bot: true,
     input: Schema.Struct({
       repo,
       number: number("pull request"),
@@ -2487,6 +2555,7 @@ export const tools: readonly ClientTool[] = [
     name: "review_thread_reply",
     description: "Reply to a review thread by its ID from pr_review_threads.",
     access: "write",
+    bot: true,
     repo: "local",
     input: Schema.Struct({
       repo: Schema.optionalKey(Schema.String).annotate({
@@ -2531,6 +2600,7 @@ export const tools: readonly ClientTool[] = [
     description:
       "Replace the body of your pull request or issue comment, or with kind review your inline review comment, by its numeric ID.",
     access: "write",
+    bot: true,
     input: Schema.Struct({
       repo,
       id: Schema.Int.annotate({ description: "The comment's numeric ID" }),
@@ -2727,6 +2797,7 @@ export const tools: readonly ClientTool[] = [
     name: "issue_comment",
     description: "Comment on an issue and return the comment's ID and URL.",
     access: "write",
+    bot: true,
     input: Schema.Struct({
       repo,
       number: number("issue"),
@@ -2899,6 +2970,7 @@ export const tools: readonly ClientTool[] = [
     description:
       "Comment on a discussion, or reply to one of its comments with replyTo, and return the comment's ID and URL.",
     access: "write",
+    bot: true,
     input: Schema.Struct({
       repo,
       number: number("discussion"),

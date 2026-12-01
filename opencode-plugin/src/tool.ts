@@ -12,6 +12,7 @@ import {
   SchemaParser,
   StandardSchema,
 } from "effect";
+import type { BotConfig } from "./bot";
 
 /** Whether a tool only reads state or changes something. */
 export type ToolAccess = "read" | "write";
@@ -124,6 +125,8 @@ export interface PreparedCall {
   readonly resource?: string | undefined;
   /** This call's access, when the tool's depends on its input, such as an API method. */
   readonly access?: ToolAccess | undefined;
+  /** Who the call acts as, when it isn't the signed-in user. */
+  readonly actor?: "bot" | undefined;
   readonly run: Effect.Effect<unknown, Tool.Error>;
 }
 
@@ -138,6 +141,7 @@ export interface ClientTool {
   readonly prepare: (
     input: ToolInput,
     directory: string,
+    bot: BotConfig,
   ) => Effect.Effect<PreparedCall, Tool.Error>;
 }
 
