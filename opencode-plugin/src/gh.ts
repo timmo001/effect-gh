@@ -299,7 +299,7 @@ const readTextFiles = (
 /** The `as` input of tools that can post as the bot. */
 const asBot = Schema.optionalKey(Schema.Literals(["bot"])).annotate({
   description:
-    "Post as the bot account set up in the plugin's options, instead of you. Not with attachments",
+    "Post as the bot account set up in the plugin's options, instead of you. Only when the user asks for the post to come from the bot; leave it out otherwise. Not with attachments",
 });
 
 /** The bot's settings for a call with `as: "bot"`, or why it can't post as the bot. */
@@ -1462,7 +1462,7 @@ const stackTools: readonly ClientTool[] = [
 
 /** The namespace's description in the Code Mode catalogue. */
 export const description =
-  "GitHub through the gh CLI: repositories (create, edit, fork, delete, read files), pull requests and their reviews, review threads and comments, stacked pull requests through the gh-stack extension (stack_*), issues, discussions, labels, releases, Actions runs, secrets, variables and caches, and search. Read-only tools cover projects, codespaces, gists, SSH, GPG and deploy keys, rulesets, autolinks, agent tasks, skills, gh's config and aliases, organisations, your status and gitignore and licence templates. `repo` defaults to the session directory's repository. Text writes take `attachments` ([{ path, alt }]), uploaded and swapped in for their local paths, including in reviews, inline review comments and discussions. With a bot set up in the plugin's options, comments, review thread replies, reviews and comment edits take `as: \"bot\"` to post as it instead of you, asking through the gh.bot permission. Prefer the typed tools; `api` (REST) and `graphql` are the escape hatches, and run without asking for GET and HEAD requests and query-only documents. To wait for an Actions run outside a pull request, start `gh.run_watch` ({ repo, runId }) with jobs.start; use dot.pr_watch for pull requests.";
+  "GitHub through the gh CLI: repositories (create, edit, fork, delete, read files), pull requests and their reviews, review threads and comments, stacked pull requests through the gh-stack extension (stack_*), issues, discussions, labels, releases, Actions runs, secrets, variables and caches, and search. Read-only tools cover projects, codespaces, gists, SSH, GPG and deploy keys, rulesets, autolinks, agent tasks, skills, gh's config and aliases, organisations, your status and gitignore and licence templates. `repo` defaults to the session directory's repository. Text writes take `attachments` ([{ path, alt }]), uploaded and swapped in for their local paths, including in reviews, inline review comments and discussions. With a bot set up in the plugin's options, comments, review thread replies, reviews and comment edits take `as: \"bot\"` to post as it instead of you, asking through the gh.bot permission. Only pass it when the user asks for the post to come from the bot; otherwise post as the user. Prefer the typed tools; `api` (REST) and `graphql` are the escape hatches, and run without asking for GET and HEAD requests and query-only documents. To wait for an Actions run outside a pull request, start `gh.run_watch` ({ repo, runId }) with jobs.start; use dot.pr_watch for pull requests.";
 
 /** GitHub through the effect-gh SDK, run in the session directory. */
 export const tools: readonly ClientTool[] = [

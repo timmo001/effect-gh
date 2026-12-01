@@ -19,7 +19,7 @@ Or import the complete `skills/effect-gh/` directory unchanged into your skill c
 
 ### Posting as a bot
 
-`pr_comment`, `pr_review`, `review_thread_reply`, `issue_comment`, `discussion_comment` and `comment_edit` take `as: "bot"` to post as a bot account instead of you. Set the bot up in the plugin's options in your OpenCode config:
+`pr_comment`, `pr_review`, `review_thread_reply`, `issue_comment`, `discussion_comment` and `comment_edit` take `as: "bot"` to post as a bot account instead of you. Agents should pass it only when you ask for a post to come from the bot, and post as you otherwise. Set the bot up in the plugin's options in your OpenCode config:
 
 ```json
 {
