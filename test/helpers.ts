@@ -131,9 +131,19 @@ export const fakeSpawner = Effect.fn("test.fakeSpawner")(function* (
   const commands: Array<ChildProcess.Command> = [];
   let releases = 0;
 
+  const {
+    exitCode = Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+    exitStatus = Effect.map(exitCode, (code) => ({
+      _tag: "Exited" as const,
+      code,
+    })),
+    ...rest
+  } = overrides;
+
   const handle = ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
-    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+    exitCode,
+    exitStatus,
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     stdin: Sink.drain,
@@ -143,7 +153,7 @@ export const fakeSpawner = Effect.fn("test.fakeSpawner")(function* (
     getInputFd: () => Sink.drain,
     getOutputFd: () => Stream.empty,
     unref: Effect.succeed(Effect.void),
-    ...overrides,
+    ...rest,
   });
 
   const spawn = Effect.fn("test.spawn")(function* (
@@ -192,11 +202,17 @@ export const scriptedSpawner = (
       const output = outputs[index] ?? { stdout: "" };
       stdins[index] = "";
 
+      const exitCode = Effect.succeed(
+        ChildProcessSpawner.ExitCode(output.exitCode ?? 0),
+      );
+
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(index + 1),
-        exitCode: Effect.succeed(
-          ChildProcessSpawner.ExitCode(output.exitCode ?? 0),
-        ),
+        exitCode,
+        exitStatus: Effect.map(exitCode, (code) => ({
+          _tag: "Exited" as const,
+          code,
+        })),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         stdin: Sink.forEach((chunk: Uint8Array) =>
