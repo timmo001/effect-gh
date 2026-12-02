@@ -7,13 +7,15 @@ import { GitHubHttpError } from "../src/errors.js";
 import { GitHub } from "../src/http.js";
 import { scriptedHttp } from "./helpers.js";
 
-const path = "/tmp/opencode/timmo001-effect-gh-main/rate-limit-retry.png";
+const directory = "/tmp/opencode/timmo001-effect-gh-main";
+const path = `${directory}/rate-limit-retry.png`;
 
 beforeAll(async () => {
   await Effect.runPromise(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
 
+      yield* fs.makeDirectory(directory, { recursive: true });
       yield* fs.writeFileString(path, "png bytes");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
