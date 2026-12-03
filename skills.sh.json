@@ -1,0 +1,10 @@
+{
+  "$schema": "https://skills.sh/schemas/skills.sh.schema.json",
+  "groupings": [
+    {
+      "title": "Use",
+      "description": "Call GitHub's REST and GraphQL APIs from Effect code with @timmo001/effect-gh.",
+      "skills": ["effect-gh"]
+    }
+  ]
+}
