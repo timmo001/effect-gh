@@ -57,6 +57,7 @@ Supported `--agent` values:
   - Trae CN (trae-cn)
   - Universal (universal)
   - Warp (warp)
+  - WordPress Studio (wp-studio)
   - Zencoder (zencoder)
 
 Use `--agent` and `--scope` to control placement, or `--dir` for a
