@@ -8,6 +8,7 @@ Current respected settings:
 - `prompt`: toggle interactive prompting in the terminal `{enabled | disabled}` (default `enabled`)
 - `prefer_editor_prompt`: toggle preference for editor-based interactive prompting in the terminal `{enabled | disabled}` (default `disabled`)
 - `expiring_credentials`: toggle preference for expiring credentials that gh refreshes automatically when logging in `{enabled | disabled}` (default `disabled`)
+- `refresh_log_path`: the file, or the directory to hold refresh.log, where gh keeps a local log of token refresh attempts to help diagnose sign-in problems; the log is off when empty
 - `pager`: the terminal pager program to send standard output to
 - `http_unix_socket`: the path to a Unix socket through which to make an HTTP connection
 - `browser`: the web browser to use for opening URLs

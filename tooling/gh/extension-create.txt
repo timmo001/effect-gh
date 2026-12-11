@@ -5,7 +5,8 @@ USAGE
   gh extension create [<name>] [flags]
 
 FLAGS
-  --precompiled string   Create a precompiled extension. Possible values: go, other
+  --hash-algorithm string   Git object hash algorithm for the extension repository: {sha1|sha256}
+  --precompiled string      Create a precompiled extension. Possible values: go, other
 
 INHERITED FLAGS
   --help[=true|false]   Show help for command
@@ -22,6 +23,9 @@ EXAMPLES
   
   # Create a non-Go precompiled extension
   $ gh extension create --precompiled=other foobar
+  
+  # Create an extension whose git repository uses SHA-256 object IDs
+  $ gh extension create --hash-algorithm sha256 foobar
 
 LEARN MORE
   Use `gh <command> <subcommand> --help` for more information about a command.
