@@ -34,7 +34,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: timmo001/workflows/.github/workflows/publish-npm-package.yml@a510c560e40be4a2d03cccb602aabaf15dbd3fef # 20261211.2
+    uses: timmo001/workflows/.github/workflows/publish-npm-package.yml@deb696ee7ba2edec222c4451b030865364c02376 # 20261213.0
     with:
       bun-version: ${{ needs.tools.outputs.bun }}
       node-version: ${{ needs.tools.outputs.node }}
@@ -46,7 +46,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: timmo001/workflows/.github/workflows/publish-jsr-package.yml@a510c560e40be4a2d03cccb602aabaf15dbd3fef # 20261211.2
+    uses: timmo001/workflows/.github/workflows/publish-jsr-package.yml@deb696ee7ba2edec222c4451b030865364c02376 # 20261213.0
     with:
       bun-version: ${{ needs.tools.outputs.bun }}
       check-command: bun install --frozen-lockfile --cwd opencode-plugin && bun run --parallel --no-exit-on-error check build
