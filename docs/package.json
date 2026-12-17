@@ -31,7 +31,7 @@
     "@timmo001/oxlint-rules": "0.7.1",
     "@types/bun": "1.4.5",
     "alchemy": "2.0.0-beta.88",
-    "astro": "7.5.1",
+    "astro": "7.5.2",
     "effect": "4.2.1",
     "oxlint": "1.98.0",
     "oxlint-tsgolint": "7.0.2009",
