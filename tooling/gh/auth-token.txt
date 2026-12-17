@@ -6,7 +6,9 @@ Without the `--hostname` flag, the default host is chosen.
 Without the `--user` flag, the active account for the host is chosen.
 
 If the token is an expired or near-expiry token that supports refreshing, it is refreshed
-automatically before being printed, unless `--no-refresh` is given.
+automatically before being printed, unless `--no-refresh` is given. A refresh rotates
+the stored credential, so do not kill this command after a short timeout; interrupting it in
+the middle of a refresh can lose the credential and require logging in again.
 
 
 USAGE

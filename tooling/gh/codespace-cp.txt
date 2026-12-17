@@ -17,6 +17,23 @@ be evaluated on the remote machine, subject to expansion of tildes, braces, glob
 environment variables, and backticks. For security, do not use this flag with arguments
 provided by untrusted users; see <https://lwn.net/Articles/835962/> for discussion.
 
+Additional `scp` flags may be passed after `--`. `gh` cannot reliably validate `scp`
+or `ssh` flags beyond ensuring that they do not conflict with existing local files or
+directories. `gh` does its best to ensure that `scp` interprets the flags you pass as
+flags, and returns an error if any argument starting with `-` matches an existing
+local file or directory.
+
+Because `scp` and `ssh` interpret arguments starting with `-` as options (some of which
+can alter SSH configuration or execute local commands), do not pass untrusted arguments
+after `--`: any argument starting with `-` that does not match a local file is passed
+through to `scp` unvalidated. Without `--`, unprefixed shell globs such as `*` can also
+match `gh codespace cp` flags (such as `-e`) when a directory contains files whose
+names start with `-`. Prefix local paths and globs with `./` (for example, `./*` or
+`./-file`) so they are always treated as local paths rather than flags. If you need
+to pass an `scp` flag that conflicts with a local file, generate an SSH config with
+`gh codespace ssh --config` and run
+`scp -F <config> [<scp-flags>...] -- <sources>... <dest>` directly.
+
 By default, the `cp` command will create a public/private ssh key pair to authenticate with
 the codespace inside the `~/.ssh directory`.
 

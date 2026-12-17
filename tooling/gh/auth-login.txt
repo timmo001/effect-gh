@@ -30,17 +30,20 @@ Specifying `ssh` for the git protocol will detect existing SSH keys to upload,
 prompting to create and upload a new key if one is not found. This can be skipped with
 `--skip-ssh-key` flag.
 
-Use `--expiring` to prefer expiring credentials that gh refreshes automatically.
+By default, `gh` requests expiring credentials and refreshes them automatically.
+Use `--no-expiring` to prefer a non-expiring token, or set the `expiring_credentials`
+configuration to `disabled`. Pass `--no-expiring=false` to override that configuration.
 This is a preference, not a guarantee: whether expiring tokens are issued depends on the
 host and the OAuth app configuration. GitHub Enterprise Server requires version 3.23 or
 later; earlier versions receive a non-expiring token instead. A host configured for them
-may issue expiring tokens even without the flag.
-Enable the `expiring_credentials` configuration to prefer expiring credentials
-without passing `--expiring` every time, and pass `--expiring=false` to request a
-non-expiring token even when that configuration is enabled.
+may issue expiring tokens even when not requested.
 When using expiring credentials for git operations, git 2.46 or newer is recommended so
 gh can mark the token as non-cacheable; with older git a credential caching helper may store
 and reuse an expired token.
+
+Expiring credentials are rotated on every refresh, so scripts and tools should not kill commands
+that may refresh them, including git operations, after a short timeout; interrupting a refresh
+can lose the credential and require logging in again.
 
 For more information on OAuth scopes, see
 <https://docs.github.com/en/developers/apps/building-oauth-apps/scopes-for-oauth-apps/>.
@@ -51,10 +54,10 @@ USAGE
 
 FLAGS
   -c, --clipboard[=true|false]          Copy one-time OAuth device code to clipboard
-      --expiring[=true|false]           Prefer expiring credentials that gh refreshes automatically, if the host supports them
   -p, --git-protocol string             The protocol to use for git operations on this host: {ssh|https}
   -h, --hostname string                 The hostname of the GitHub instance to authenticate with
       --insecure-storage[=true|false]   Save authentication credentials in plain text instead of credential store
+      --no-expiring[=true|false]        Do not request expiring credentials
   -s, --scopes strings                  Additional authentication scopes to request
       --skip-ssh-key[=true|false]       Skip generate/upload SSH key prompt
   -w, --web[=true|false]                Open a browser to authenticate
@@ -69,6 +72,9 @@ EXAMPLES
   
   # Open a browser to authenticate and copy one-time OAuth code to clipboard
   $ gh auth login --web --clipboard
+  
+  # Authenticate without requesting an expiring token
+  $ gh auth login --no-expiring
   
   # Authenticate against github.com by reading the token from a file
   $ gh auth login --with-token < mytoken.txt
