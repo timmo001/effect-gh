@@ -4,7 +4,11 @@ import { Gh, type GhOptions } from "./gh.js";
 const hostArgs = (hostname: string | undefined) =>
   hostname === undefined ? [] : ["--hostname", hostname];
 
-/** Whether gh has a usable login, for one host or for every configured host. */
+/**
+ * Whether gh has a usable login, for one host or for every configured host.
+ * gh refreshes an expiring token here, which rotates the stored credential, so
+ * avoid a short timeout: interrupting a refresh can lose the login.
+ */
 export const status = Effect.fn("Auth.status")(function* (
   hostname?: string,
   options?: GhOptions,
@@ -21,7 +25,8 @@ export const status = Effect.fn("Auth.status")(function* (
 
 /**
  * Whether gh can print a token. The output is drained and never kept, so the
- * token cannot reach logs, reports or errors.
+ * token cannot reach logs, reports or errors. Like {@link status}, it may
+ * refresh an expiring token, so avoid a short timeout.
  */
 export const hasToken = Effect.fn("Auth.hasToken")(function* (
   hostname?: string,

@@ -301,7 +301,10 @@ export const logs = Effect.fn("Codespace.logs")(function* (
 
 /** Input for {@link cp}. */
 export interface CpInput extends Target {
-  /** Paths to copy. Prefix a codespace path with `remote:`. */
+  /**
+   * Paths to copy. Prefix a codespace path with `remote:`, and a local path
+   * that starts with `-` with `./`, or gh reads it as a flag.
+   */
   readonly sources: ReadonlyArray<string>;
   /** The destination, which must be a directory with several sources. */
   readonly destination: string;

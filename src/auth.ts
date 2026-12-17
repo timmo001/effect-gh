@@ -28,7 +28,9 @@ export const Token = {
 
   /**
    * The token of the account gh is signed in to, from `gh auth token`, read
-   * once. Needs the gh CLI.
+   * once. Needs the gh CLI. gh may refresh an expiring token first, which
+   * rotates the stored credential, so avoid a short timeout: interrupting a
+   * refresh can lose the login.
    */
   fromGhCli: Effect.fn("Token.fromGhCli")(function* (
     input: { readonly hostname?: string } = {},
