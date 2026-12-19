@@ -35,7 +35,7 @@
     "effect": "4.2.1",
     "oxlint": "1.98.0",
     "oxlint-tsgolint": "7.1.2000",
-    "wrangler": "4.175.0"
+    "wrangler": "4.176.0"
   },
   "trustedDependencies": [
     "esbuild",
