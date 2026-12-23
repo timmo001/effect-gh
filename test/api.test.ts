@@ -12,7 +12,9 @@ import type { GitHub } from "../src/http.js";
 import { scriptedHttp } from "./helpers.js";
 
 test("raw sends an explicit method, JSON body, literal headers and the Enterprise host", async () => {
-  const fake = scriptedHttp([{ body: "plain response" }]);
+  const fake = scriptedHttp([{ body: "plain response" }], {
+    baseUrl: "https://git.example.test/api/v3",
+  });
 
   const body = {
     title: "@private-file",

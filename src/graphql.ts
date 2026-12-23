@@ -19,7 +19,7 @@ export class ParseError extends Schema.TaggedError<ParseError>()(
 
 export type Variables = { readonly [name: string]: Schema.Json };
 
-/** The GitHub host for Enterprise Server. */
+/** The host a query is for, which must be the layer's own. */
 export interface QueryOptions {
   readonly hostname?: string;
 }

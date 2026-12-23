@@ -9,9 +9,10 @@ import * as Graphql from "../src/graphql.js";
 import { scriptedHttp } from "./helpers.js";
 
 test("query posts the document and variables and decodes data", async () => {
-  const fake = scriptedHttp([
-    { body: { data: { viewer: { login: "octocat" } } } },
-  ]);
+  const fake = scriptedHttp(
+    [{ body: { data: { viewer: { login: "octocat" } } } }],
+    { baseUrl: "https://github.example/api/v3" },
+  );
 
   const result = await fake.run(
     Graphql.query(

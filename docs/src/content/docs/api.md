@@ -17,7 +17,7 @@ const viewer = Api.json(
 );
 ```
 
-Requests accept `hostname`, `headers`, `query` and a JSON `body`.
+Requests accept `hostname`, `headers`, `query` and a JSON `body`. `hostname` can only name the [layer's own host](/core).
 
 `Api.pages(request, pageSchema)` runs a bodyless GET, follows `Link` headers and returns an array of decoded pages, not flattened items. `Api.pageStream` gives the pages as a `Stream`.
 

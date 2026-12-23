@@ -259,7 +259,7 @@ const replyOptions = Schema.Struct({
   /** Node ID of the top-level discussion comment to reply to. */
   commentId: Schema.NonEmptyString,
   body: Schema.NonEmptyString,
-  /** GitHub Enterprise Server host; defaults to github.com. */
+  /** The layer's Enterprise Server host; leave out for github.com. */
   hostname: Schema.optionalKey(Schema.NonEmptyString),
   /** The discussion's repository; needed to upload `attachments`. */
   repo: Schema.optionalKey(repository),

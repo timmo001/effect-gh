@@ -92,8 +92,13 @@ the token itself. `Auth.scopes()` returns the token's classic OAuth scopes from
 the `x-oauth-scopes` header, or `None` for fine-grained and installation tokens.
 
 For GitHub Enterprise Server, set `baseUrl` to `https://HOST/api/v3`, or pass
-`hostname` to `Auth.layerFromGhCli`. Operations also accept a `HOST/OWNER/REPO`
-repository, and requests take a `hostname`; those use that host's `/api/v3` root.
+`hostname` to `Auth.layerFromGhCli`.
+
+A layer's token is only sent to one host: github.com, or `baseUrl`'s. A request
+that a `hostname`, `HOST/OWNER/REPO` repository, URL or `Link` header would send
+elsewhere, or without the https of the layer's root, fails with
+`GitHubInvalidOptionsError` before anything is sent. To talk to two hosts, build
+two layers.
 
 `layerFromGhCli` is the only part of the main entry that runs `gh`. Provide the
 platform layer for its `ChildProcessSpawner`, for example `NodeServices.layer`
@@ -444,7 +449,7 @@ Mutations never retry.
 `Graphql.query(document, variables, schema, options?)` posts through the
 `GitHub` service and decodes `data` with the schema. A response with `errors`
 fails with `GitHubGraphQLError`, carrying each error's message, type and path.
-Pass `hostname` in the options for GitHub Enterprise Server.
+Pass `hostname` in the options to name the layer's GitHub Enterprise Server host.
 
 `Graphql.operations(document)` parses a document with the `graphql` package,
 without running it, and returns each operation's kind (`query`, `mutation` or
@@ -469,8 +474,8 @@ pieces.
 Private repositories fail with `AttachmentPrivateRepositoryError`, because their
 assets 404 for anyone without access. Assets 404 until they are used in a post.
 A 404 from the upload means the token can't write to the repository. Uploads go
-to `uploads.github.com`, never retry, and fail with `GitHubFileError` when the
-file can't be read.
+to `uploads.github.com`, so they only work on a github.com layer. They never
+retry, and fail with `GitHubFileError` when the file can't be read.
 
 ## Other modules
 

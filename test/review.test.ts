@@ -43,10 +43,13 @@ const threadsPage = (
 });
 
 test("threads follow the cursor, flatten comments and filter resolved ones", async () => {
-  const fake = scriptedHttp([
-    threadsPage([thread("T1", true)], "c1"),
-    threadsPage([thread("T2", false)], null),
-  ]);
+  const fake = scriptedHttp(
+    [
+      threadsPage([thread("T1", true)], "c1"),
+      threadsPage([thread("T2", false)], null),
+    ],
+    { baseUrl: "https://github.example/api/v3" },
+  );
 
   const result = await fake.run(
     Review.threads({

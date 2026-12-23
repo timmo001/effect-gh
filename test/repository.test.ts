@@ -18,12 +18,18 @@ const repository = {
 };
 
 test("view maps the repository and sends Enterprise hosts to their own API", async () => {
-  const fake = scriptedHttp([{ body: rest }, { body: rest }]);
+  const fake = scriptedHttp([{ body: rest }]);
+
+  const enterprise = scriptedHttp([{ body: rest }], {
+    baseUrl: "https://enterprise.example/api/v3",
+  });
 
   expect(await fake.run(Repository.view("owner/repo"))).toEqual(repository);
-  await fake.run(Repository.view("enterprise.example/owner/repo"));
+  await enterprise.run(Repository.view("enterprise.example/owner/repo"));
   expect(
-    fake.requests.map(({ method, host, path }) => ({ method, host, path })),
+    [...fake.requests, ...enterprise.requests].map(
+      ({ method, host, path }) => ({ method, host, path }),
+    ),
   ).toEqual([
     { method: "GET", host: "api.github.com", path: "repos/owner/repo" },
     {

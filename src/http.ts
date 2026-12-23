@@ -44,9 +44,13 @@ export type QueryValue = string | number | boolean;
 /** A REST request. `endpoint` is a path under the API root, such as `repos/owner/name/issues`. */
 export interface RestRequest {
   readonly method: Method;
-  /** A path under the API root, or an absolute URL. */
+  /** A path under the API root, or an absolute URL on the layer's host. */
   readonly endpoint: string;
-  /** GitHub Enterprise Server host to send the request to instead of the layer's. */
+  /**
+   * The host the request is for, where `github.com` means the layer's own API
+   * root. The layer only sends to its own host, so any other fails with
+   * GitHubInvalidOptionsError.
+   */
   readonly hostname?: string;
   readonly query?: Readonly<
     Record<string, QueryValue | ReadonlyArray<QueryValue>>
@@ -78,7 +82,7 @@ export interface RateLimitSnapshot extends Schema.Schema.Type<
 > {}
 
 export interface GraphQLOptions {
-  /** GitHub Enterprise Server host to send the query to. */
+  /** The host the query is for, which must be the layer's own. */
   readonly hostname?: string;
 }
 
@@ -115,7 +119,10 @@ export interface Interface {
     schema: S,
     options?: GraphQLOptions,
   ) => Effect.Effect<S["Type"], GitHubError, S["DecodingServices"]>;
-  /** Uploads a file as a user attachment and returns its URL for use in Markdown. */
+  /**
+   * Uploads a file as a user attachment and returns its URL for use in Markdown.
+   * github.com only.
+   */
   readonly upload: (input: UploadInput) => Effect.Effect<string, GitHubError>;
   /** The quota of a rate-limit resource as of the last response that reported it. */
   readonly rateLimit: (
@@ -131,6 +138,7 @@ export class GitHub extends Context.Service<GitHub, Interface>()(
 }
 
 export interface LayerOptions {
+  /** Only sent to one host: github.com, or `baseUrl`'s. */
   readonly token: Redacted.Redacted;
   /** REST API root. Defaults to `https://api.github.com`; Enterprise Server uses `https://HOST/api/v3`. */
   readonly baseUrl?: string;
@@ -141,6 +149,42 @@ export interface LayerOptions {
 
 const defaultBaseUrl = "https://api.github.com";
 const uploadsUrl = "https://uploads.github.com/user-attachments/assets";
+
+// github.com serves its site, API and uploads from separate hosts.
+const githubHosts = new Set([
+  "github.com",
+  "api.github.com",
+  "uploads.github.com",
+]);
+
+const tokenHost = (url: URL) =>
+  githubHosts.has(url.host) ? "github.com" : url.host;
+
+/**
+ * `target` parsed, once it is known to be on the host the layer's token is for
+ * and to keep the https of the layer's own root.
+ */
+const tokenUrl = (target: string, baseUrl: string) =>
+  Effect.try({
+    try: () => {
+      const root = new URL(baseUrl);
+      const url = new URL(target);
+      const owner = tokenHost(root);
+
+      if (tokenHost(url) !== owner)
+        throw new Error(
+          `Refused to send a request to ${url.host}: this layer's token is for ${owner}. Build another layer for another host.`,
+        );
+
+      if (root.protocol === "https:" && url.protocol !== "https:")
+        throw new Error(
+          `Refused to send a request to ${url.host} without https: this layer's token is for ${owner}.`,
+        );
+
+      return url.href;
+    },
+    catch: (cause) => new GitHubInvalidOptionsError({ cause }),
+  });
 
 const apiRoot = (hostname: string | undefined, baseUrl: string) =>
   hostname === undefined || hostname === "github.com"
@@ -298,11 +342,19 @@ export const layerHttpClient = (
         "user-agent": options.userAgent ?? "@timmo001/effect-gh",
       };
 
+      // The only place the token is added to a request, after its host is checked.
       const transport = Effect.fnUntraced(function* (
         request: HttpClientRequest.HttpClientRequest,
       ) {
+        const url = yield* tokenUrl(request.url, baseUrl);
+
         const response = yield* client
-          .execute(request)
+          .execute(
+            request.pipe(
+              HttpClientRequest.setUrl(url),
+              HttpClientRequest.bearerToken(Redacted.value(options.token)),
+            ),
+          )
           .pipe(Effect.mapError((cause) => new GitHubNetworkError({ cause })));
 
         const text = yield* response.text.pipe(
@@ -359,9 +411,7 @@ export const layerHttpClient = (
             ),
           };
 
-          const base = HttpClientRequest.make(request.method)(url, {
-            headers,
-          }).pipe(HttpClientRequest.bearerToken(Redacted.value(options.token)));
+          const base = HttpClientRequest.make(request.method)(url, { headers });
 
           const http =
             request.body === undefined
@@ -401,9 +451,7 @@ export const layerHttpClient = (
                   ...baseHeaders,
                   ...current.headers,
                 },
-              }).pipe(
-                HttpClientRequest.bearerToken(Redacted.value(options.token)),
-              ),
+              }),
             );
 
             if (result.status < 200 || result.status >= 300)
@@ -449,7 +497,6 @@ export const layerHttpClient = (
 
           const { result } = yield* transport(
             HttpClientRequest.post(url, { headers: baseHeaders }).pipe(
-              HttpClientRequest.bearerToken(Redacted.value(options.token)),
               HttpClientRequest.bodyJsonUnsafe(body),
             ),
           );
@@ -497,10 +544,7 @@ export const layerHttpClient = (
                 ...baseHeaders,
                 "content-type": "application/octet-stream",
               },
-            }).pipe(
-              HttpClientRequest.bearerToken(Redacted.value(options.token)),
-              HttpClientRequest.bodyUint8Array(bytes),
-            ),
+            }).pipe(HttpClientRequest.bodyUint8Array(bytes)),
           );
 
           if (result.status === 404)

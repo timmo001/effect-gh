@@ -47,4 +47,4 @@ Choose where the token comes from:
 - `layer({ token: Redacted.make(token) })` uses a token you hold.
 - `Auth.layerFromGhCli()` reads the token of the account `gh` is signed in to, once, with `gh auth token`. Install [GitHub CLI](https://cli.github.com/) and run `gh auth login` first, and provide a `ChildProcessSpawner`.
 
-For GitHub Enterprise Server, set `baseUrl` to `https://HOST/api/v3`, or pass `hostname` to `Auth.layerFromGhCli`.
+For GitHub Enterprise Server, set `baseUrl` to `https://HOST/api/v3`, or pass `hostname` to `Auth.layerFromGhCli`. A layer only talks to [its own host](/core), so build one layer for each.

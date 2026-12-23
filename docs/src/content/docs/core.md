@@ -35,6 +35,7 @@ const fromGhCli = Auth.layerFromGhCli();
 - `Auth.layerFromEnv(settings?)` reads `GH_TOKEN`, then `GITHUB_TOKEN`.
 - `layer({ token })` takes a `Redacted` token, so it can't reach logs or errors. It also accepts `baseUrl` (`https://HOST/api/v3` for Enterprise Server), `userAgent` and `timeout`. Like the other two it needs a `FileSystem`, such as `NodeServices.layer`, for uploads.
 - `Auth.layerFromGhCli({ hostname?, ...settings }, ghOptions?)` runs `gh auth token` once when the layer builds, then talks to the API directly. It needs a `ChildProcessSpawner` from your platform layer.
+  A layer's token is only sent to one host: github.com, or `baseUrl`'s. A request that a `hostname`, `HOST/OWNER/REPO` repository, URL or `Link` header would send elsewhere, or without the https of the layer's root, fails with `GitHubInvalidOptionsError` before anything is sent. To talk to two hosts, build two layers. Uploads work on github.com only.
 
 `Auth.scopes()` returns the token's classic OAuth scopes, or `None` for fine-grained and installation tokens. `layerHttpClient` builds the layer on an Effect `HttpClient` you supply.
 

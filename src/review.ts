@@ -159,7 +159,7 @@ export const threads = Effect.fn("Review.threads")(function* (
 
 const threadOptions = Schema.Struct({
   threadId: Schema.NonEmptyString,
-  /** GitHub Enterprise Server host; defaults to github.com. */
+  /** The layer's Enterprise Server host; leave out for github.com. */
   hostname: Schema.optionalKey(Schema.NonEmptyString),
 });
 
