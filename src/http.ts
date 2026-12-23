@@ -160,15 +160,36 @@ const githubHosts = new Set([
 const tokenHost = (url: URL) =>
   githubHosts.has(url.host) ? "github.com" : url.host;
 
+type UrlName = "baseUrl" | "request URL";
+
+// The runtime's own parse error carries the whole address, so it is never used.
+const parseUrl = (value: string, name: UrlName) => {
+  if (!URL.canParse(value)) throw new Error(`The ${name} is not a valid URL.`);
+
+  return new URL(value);
+};
+
+const requireWebUrl = (url: URL, name: UrlName) => {
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    throw new Error(`The ${name} must use http or https.`);
+
+  if (url.username !== "" || url.password !== "")
+    throw new Error(`The ${name} must not have a username or password.`);
+};
+
 /**
- * `target` parsed, once it is known to be on the host the layer's token is for
- * and to keep the https of the layer's own root.
+ * `target` parsed, once it is known to be on the host the layer's token is for,
+ * to keep the https of the layer's own root, and to be http or https without
+ * userinfo, as the root must be too.
  */
 const tokenUrl = (target: string, baseUrl: string) =>
   Effect.try({
     try: () => {
-      const root = new URL(baseUrl);
-      const url = new URL(target);
+      const root = parseUrl(baseUrl, "baseUrl");
+
+      requireWebUrl(root, "baseUrl");
+
+      const url = parseUrl(target, "request URL");
       const owner = tokenHost(root);
 
       if (tokenHost(url) !== owner)
@@ -180,6 +201,8 @@ const tokenUrl = (target: string, baseUrl: string) =>
         throw new Error(
           `Refused to send a request to ${url.host} without https: this layer's token is for ${owner}.`,
         );
+
+      requireWebUrl(url, "request URL");
 
       return url.href;
     },
@@ -197,11 +220,15 @@ const graphqlUrl = (root: string) =>
     : `${root.replace(/\/+$/, "")}/graphql`;
 
 const buildUrl = (request: RestRequest, baseUrl: string) => {
-  const url = /^https?:\/\//.test(request.endpoint)
-    ? new URL(request.endpoint)
-    : new URL(
-        `${apiRoot(request.hostname, baseUrl).replace(/\/+$/, "")}/${request.endpoint.replace(/^\/+/, "")}`,
-      );
+  // Checked first, so a failure below is the request's.
+  parseUrl(baseUrl, "baseUrl");
+
+  const url = parseUrl(
+    /^https?:\/\//.test(request.endpoint)
+      ? request.endpoint
+      : `${apiRoot(request.hostname, baseUrl).replace(/\/+$/, "")}/${request.endpoint.replace(/^\/+/, "")}`,
+    "request URL",
+  );
 
   for (const [key, value] of Object.entries(request.query ?? {}))
     for (const item of Array.isArray(value) ? value : [value])
@@ -347,6 +374,14 @@ export const layerHttpClient = (
         request: HttpClientRequest.HttpClientRequest,
       ) {
         const url = yield* tokenUrl(request.url, baseUrl);
+
+        // Bun sends a Host header as given, beside the token.
+        if (request.headers["host"] !== undefined)
+          return yield* new GitHubInvalidOptionsError({
+            cause: new Error(
+              "Refused to send a request with its own Host header: the URL alone names the host.",
+            ),
+          });
 
         const response = yield* client
           .execute(

@@ -135,6 +135,97 @@ test.each<[string, Effect.Effect<unknown, GitHubError, GitHub>, string]>([
   expect(fake.requests).toHaveLength(0);
 });
 
+// The error with its cause's message and every own property, as a log would see it.
+const serialise = (error: GitHubError) => {
+  expect(error).toBeInstanceOf(GitHubInvalidOptionsError);
+
+  const cause = "cause" in error ? error.cause : undefined;
+
+  if (!(cause instanceof Error)) throw new Error("expected an Error cause");
+
+  expect(cause.cause).toBeUndefined();
+
+  const text = [error, cause]
+    .flatMap((value) => [
+      String(value),
+      ...Object.entries(Object.getOwnPropertyDescriptors(value)).map(
+        ([name, property]) => `${name}: ${String(property.value)}`,
+      ),
+    ])
+    .join("\n");
+
+  for (const secret of ["test-token", "demo", "hunter2", "access=private"])
+    expect(text).not.toContain(secret);
+
+  return text;
+};
+
+const unparsable = "https://demo:hunter2@ghe.invalid:port/?access=private";
+
+test.each<
+  [string, Effect.Effect<unknown, GitHubError, GitHub>, string, string]
+>([
+  [
+    "an invalid request URL",
+    get(unparsable),
+    "request URL is not a valid URL",
+    "https://api.github.com",
+  ],
+  [
+    "an invalid hostname",
+    get("user", "demo:hunter2@ghe.invalid:port"),
+    "request URL is not a valid URL",
+    "https://api.github.com",
+  ],
+  ["an invalid baseUrl", get("user"), "baseUrl is not a valid URL", unparsable],
+  [
+    "a file: baseUrl",
+    get("user"),
+    "baseUrl must use http or https",
+    "file:///tmp",
+  ],
+  [
+    "userinfo in baseUrl",
+    get("user"),
+    "baseUrl must not have a username or password",
+    "https://demo:hunter2@ghe.invalid/api/v3",
+  ],
+  [
+    "userinfo on the layer's own host",
+    get("https://demo:hunter2@api.github.com/user?access=private"),
+    "request URL must not have a username or password",
+    "https://api.github.com",
+  ],
+  [
+    "a Host header",
+    Api.raw({
+      endpoint: "user",
+      method: "GET",
+      headers: { HoSt: "elsewhere.invalid" },
+    }),
+    "its own Host header",
+    "https://api.github.com",
+  ],
+])("%s is refused before sending", async (_, call, reason, baseUrl) => {
+  const fake = scriptedHttp([], { baseUrl });
+
+  expect(serialise(await fake.fail(call))).toContain(reason);
+  expect(fake.requests).toHaveLength(0);
+});
+
+test("an invalid next-page link is refused without requesting it", async () => {
+  const fake = scriptedHttp([
+    { body: [], headers: { link: `<${unparsable}>; rel="next"` } },
+  ]);
+
+  const error = await fake.fail(
+    Api.pages({ method: "GET", endpoint: "user/repos" }, Schema.Unknown),
+  );
+
+  expect(serialise(error)).toContain("request URL is not a valid URL");
+  expect(fake.requests).toHaveLength(1);
+});
+
 test("a stub on http keeps working for its own origin", async () => {
   const fake = scriptedHttp(
     [

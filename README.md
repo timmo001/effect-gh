@@ -97,8 +97,9 @@ For GitHub Enterprise Server, set `baseUrl` to `https://HOST/api/v3`, or pass
 A layer's token is only sent to one host: github.com, or `baseUrl`'s. A request
 that a `hostname`, `HOST/OWNER/REPO` repository, URL or `Link` header would send
 elsewhere, or without the https of the layer's root, fails with
-`GitHubInvalidOptionsError` before anything is sent. To talk to two hosts, build
-two layers.
+`GitHubInvalidOptionsError` before anything is sent. So does a request with a
+`Host` header, userinfo in its URL or `baseUrl`, or a scheme other than http and
+https. To talk to two hosts, build two layers.
 
 `layerFromGhCli` is the only part of the main entry that runs `gh`. Provide the
 platform layer for its `ChildProcessSpawner`, for example `NodeServices.layer`
