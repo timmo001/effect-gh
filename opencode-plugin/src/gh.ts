@@ -1004,28 +1004,33 @@ const fillEndpoint = (endpoint: string, cwd: string) =>
  * repository and reach another.
  */
 const endpointPattern = (endpoint: string) => {
-  const url = /^https?:\/\//.test(endpoint)
+  const address = /^https?:\/\//.test(endpoint)
     ? endpoint
     : `https://api.github.com/${endpoint.replace(/^\/+/, "")}`;
 
-  if (!URL.canParse(url))
+  if (!URL.canParse(address))
     return Effect.fail(
       new Tool.Error({ message: `Not a valid endpoint: ${endpoint}` }),
     );
 
-  const path = new URL(url).pathname.slice(1);
+  const url = new URL(address);
+
+  // GitHub ignores extra leading slashes, and a saved * would match anything
+  const path = url.pathname.replace(/^\/+/, "").replaceAll("*", "%2A");
 
   // Names and IDs can be all digits too, so they stay out of the placeholders
   const [target = ""] =
-    /^(?:repos\/[^/]+\/[^/]+|(?:repositories|organizations)\/[^/]+)/.exec(
+    /^(?:repos\/[^/]+\/[^/]+|(?:repositories|organizations|orgs|users)\/[^/]+)/.exec(
       path,
     ) ?? [];
 
+  const pattern = `${target}${path
+    .slice(target.length)
+    .replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/{sha}")
+    .replace(/\/\d+(?=\/|$)/g, "/{number}")}`;
+
   return Effect.succeed(
-    `${target}${path
-      .slice(target.length)
-      .replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/{sha}")
-      .replace(/\/\d+(?=\/|$)/g, "/{number}")}`,
+    url.host === "api.github.com" ? pattern : `${url.host}/${pattern}`,
   );
 };
 
@@ -3604,13 +3609,12 @@ export const tools: readonly ClientTool[] = [
     classify: (input, cwd) => {
       const method = input.method ?? "GET";
 
-      if (/^\/?graphql(?:[?#]|$)/.test(input.endpoint))
-        return Effect.fail(
-          new Tool.Error({ message: "Use the graphql tool for GraphQL" }),
-        );
-
       return fillEndpoint(input.endpoint, cwd).pipe(
         Effect.flatMap(endpointPattern),
+        Effect.filterOrFail(
+          (pattern) => !/^(?:[^/]+\/)?(?:api\/)?graphql$/.test(pattern),
+          () => new Tool.Error({ message: "Use the graphql tool for GraphQL" }),
+        ),
         Effect.map((pattern): Classified => ({
           access: method === "GET" || method === "HEAD" ? "read" : "write",
           resource: `${method} ${pattern}`,
