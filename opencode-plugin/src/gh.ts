@@ -562,6 +562,70 @@ const repoRequest = (
     : { ...request, endpoint, hostname: target.hostname };
 };
 
+const OpenPullRequests = Schema.Struct({
+  repository: Schema.Struct({ viewerPermission: Schema.String }),
+  open: Schema.Struct({ issueCount: Schema.Int }),
+  drafts: Schema.Struct({ issueCount: Schema.Int }),
+});
+
+/**
+ * Fail with GitHub's refusal to open or ready a pull request, adding that its
+ * cap on open pull requests is the likely reason. The cap only binds people
+ * without write access, so the refusal stays as it was with push access, with
+ * none open, or when the repository or the counts can't be read.
+ */
+const explainRefusal = <E>(
+  repo: string,
+  refusal: E,
+  { refused, advice }: { readonly refused: string; readonly advice: string[] },
+) => {
+  const target = restTarget(repo);
+  const [owner = "", name = ""] = target.path.split("/");
+  const open = `repo:${target.path} is:pr is:open author:@me`;
+
+  return Graphql.query(
+    "query($owner:String!,$name:String!,$open:String!,$drafts:String!){repository(owner:$owner,name:$name){viewerPermission}open:search(type:ISSUE,query:$open){issueCount}drafts:search(type:ISSUE,query:$drafts){issueCount}}",
+    { owner, name, open, drafts: `${open} draft:true` },
+    OpenPullRequests,
+    target.hostname === undefined ? {} : { hostname: target.hostname },
+  ).pipe(
+    // Short of the tool's own timeout, which would replace the refusal
+    Effect.timeout("10 seconds"),
+    Effect.option,
+    Effect.flatMap((found) =>
+      Effect.fail(
+        Option.isSome(found) &&
+          ["READ", "TRIAGE"].includes(
+            found.value.repository.viewerPermission,
+          ) &&
+          found.value.open.issueCount > 0
+          ? new Tool.Error({
+              message: [
+                `GitHub refused ${refused} although the repository is readable. A likely reason is the repository's cap on open pull requests for people without write access.`,
+                `The signed-in user's open pull requests in ${target.path}: ${found.value.open.issueCount}, of which drafts: ${found.value.drafts.issueCount}.`,
+                ...advice,
+                toGhError(refusal).message,
+              ].join("\n"),
+              error: refusal,
+            })
+          : refusal,
+      ),
+    ),
+  );
+};
+
+/** A pull request URL names its own repository, which wins over the call's. */
+const selectedRepository = (selected: number | string, call: GhCall) => {
+  const [, host, path] =
+    /^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/(?:pull|issues)\//.exec(
+      String(selected),
+    ) ?? [];
+
+  if (path === undefined) return call.repo;
+
+  return host === "github.com" ? path : `${host}/${path}`;
+};
+
 const RepositoryResponse = Schema.Struct({
   full_name: Schema.String,
   html_url: Schema.String,
@@ -2198,7 +2262,22 @@ export const tools: readonly ClientTool[] = [
           body: text,
           assignees: input.assignees,
           draft: input.draft,
-        });
+        }).pipe(
+          Effect.catchTag("GitHubHttpError", (error) =>
+            // Not the assignees request, which follows a created pull request
+            error.status === 404 &&
+            error.method === "POST" &&
+            error.url.endsWith("/pulls")
+              ? explainRefusal(call.repo, error, {
+                  refused: "the pull request",
+                  advice: [
+                    "A draft may be refused too, as repositories can count drafts, so don't retry: wait for one of them to merge or close.",
+                    `The other thing to check is that the head branch ${head} exists on GitHub.`,
+                  ],
+                })
+              : Effect.fail(error),
+          ),
+        );
 
         if (input.labels !== undefined && input.labels.length > 0)
           yield* PullRequest.edit(created.url, {
@@ -2329,7 +2408,24 @@ export const tools: readonly ClientTool[] = [
           PullRequest.ready(selected, {
             repository: call.repo,
             ...(input.draft && { undo: true }),
-          }),
+          }).pipe(
+            Effect.catchTag("GitHubGraphQLError", (error) =>
+              !input.draft &&
+              error.errors.some((entry) =>
+                entry.message.includes(
+                  "does not have the correct permissions to execute",
+                ),
+              )
+                ? explainRefusal(selectedRepository(selected, call), error, {
+                    refused: "to mark the pull request ready",
+                    advice: [
+                      "Repositories can count drafts towards the cap, so don't retry: wait for one of them to merge or close.",
+                      "The other thing to check is that the pull request is yours: marking someone else's ready needs write access.",
+                    ],
+                  })
+                : Effect.fail(error),
+            ),
+          ),
         ),
       ),
   }),
