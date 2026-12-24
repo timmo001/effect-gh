@@ -336,7 +336,8 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
   /** The call's access and resource, for tools that read or write depending on their input. */
   readonly classify?: (
     input: S["Type"],
-  ) => Effect.Effect<Classified, Tool.Error | Graphql.ParseError>;
+    cwd: string,
+  ) => Effect.Effect<Classified, Tool.Error | Graphql.ParseError, Gh>;
   /** The permission resource after the tool id; the repository when unset. */
   readonly resource?: (input: S["Type"], repo: string) => string | undefined;
   readonly run: (
@@ -412,7 +413,7 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
                     const classified =
                       tool.classify === undefined
                         ? undefined
-                        : yield* tool.classify(decoded);
+                        : yield* tool.classify(decoded, directory);
 
                     const call = { cwd: directory, repo };
 
@@ -983,17 +984,50 @@ const postComment = (repo: string, issue: number, text: string) =>
     Schema.Struct({ id: Schema.Int, html_url: Schema.String }),
   ).pipe(Effect.map((comment) => ({ id: comment.id, url: comment.html_url })));
 
-/** An API endpoint with owners, repositories, numbers and SHAs as placeholders, so "always allow" covers its shape. */
-const endpointPattern = (endpoint: string) =>
-  (
-    endpoint
-      .replace(/^https?:\/\/[^/]+\//, "")
-      .replace(/^\//, "")
-      .split(/[?#]/)[0] ?? ""
-  )
-    .replace(/^repos\/[^/]+\/[^/]+/, "repos/{owner}/{repo}")
-    .replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/{sha}")
-    .replace(/\/\d+(?=\/|$)/g, "/{number}");
+/** An API endpoint with {owner} and {repo} filled from the session directory's repository. */
+const fillEndpoint = (endpoint: string, cwd: string) =>
+  /\{(?:owner|repo)\}/.test(endpoint)
+    ? currentRepository(cwd).pipe(
+        Effect.map((current) => {
+          const [owner = "", name = ""] = current.split("/").slice(-2);
+
+          return endpoint
+            .replaceAll("{owner}", owner)
+            .replaceAll("{repo}", name);
+        }),
+      )
+    : Effect.succeed(endpoint);
+
+/**
+ * An API endpoint's path with numbers and SHAs as placeholders, so "always allow" covers its shape
+ * in the repository it names and no other. Parsed as the request will be, so `..` can't name one
+ * repository and reach another.
+ */
+const endpointPattern = (endpoint: string) => {
+  const url = /^https?:\/\//.test(endpoint)
+    ? endpoint
+    : `https://api.github.com/${endpoint.replace(/^\/+/, "")}`;
+
+  if (!URL.canParse(url))
+    return Effect.fail(
+      new Tool.Error({ message: `Not a valid endpoint: ${endpoint}` }),
+    );
+
+  const path = new URL(url).pathname.slice(1);
+
+  // Names and IDs can be all digits too, so they stay out of the placeholders
+  const [target = ""] =
+    /^(?:repos\/[^/]+\/[^/]+|(?:repositories|organizations)\/[^/]+)/.exec(
+      path,
+    ) ?? [];
+
+  return Effect.succeed(
+    `${target}${path
+      .slice(target.length)
+      .replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/{sha}")
+      .replace(/\/\d+(?=\/|$)/g, "/{number}")}`,
+  );
+};
 
 const prViewFields = [
   "number",
@@ -3567,7 +3601,7 @@ export const tools: readonly ClientTool[] = [
         description: "Fetch every page of a GET, returned as an array of pages",
       }),
     }),
-    classify: (input) => {
+    classify: (input, cwd) => {
       const method = input.method ?? "GET";
 
       if (/^\/?graphql(?:[?#]|$)/.test(input.endpoint))
@@ -3575,22 +3609,20 @@ export const tools: readonly ClientTool[] = [
           new Tool.Error({ message: "Use the graphql tool for GraphQL" }),
         );
 
-      return Effect.succeed({
-        access: method === "GET" || method === "HEAD" ? "read" : "write",
-        resource: `${method} ${endpointPattern(input.endpoint)}`,
-      });
+      return fillEndpoint(input.endpoint, cwd).pipe(
+        Effect.flatMap(endpointPattern),
+        Effect.map((pattern): Classified => ({
+          access: method === "GET" || method === "HEAD" ? "read" : "write",
+          resource: `${method} ${pattern}`,
+        })),
+        Effect.mapError(toGhError),
+      );
     },
     run: ({ paginate, body: requestBody, ...input }, call) =>
       Effect.gen(function* () {
-        const placeholders = /\{(?:owner|repo)\}/.test(input.endpoint);
-        const current = placeholders ? yield* currentRepository(call.cwd) : "";
-        const [owner = "", name = ""] = current.split("/").slice(-2);
-
         const request = {
           ...input,
-          endpoint: input.endpoint
-            .replaceAll("{owner}", owner)
-            .replaceAll("{repo}", name),
+          endpoint: yield* fillEndpoint(input.endpoint, call.cwd),
           method: input.method ?? "GET",
         };
 
