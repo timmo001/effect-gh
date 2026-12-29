@@ -5,6 +5,7 @@ export default {
   ignorePatterns: ["dist/**", "docs/**"],
   options: {
     typeAware: true,
+    typeCheck: true,
     maxWarnings: 0,
   },
 };
