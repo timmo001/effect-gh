@@ -195,15 +195,35 @@ const toGhError = (cause: unknown): Tool.Error => {
   return toToolError(cause);
 };
 
-/** The session directory's repository, as gh sees it (its remotes and default). */
-const currentRepository = (cwd: string) =>
+/** [HOST/]OWNER/REPO as `gh repo view` finds it, under its current name after any rename or transfer. */
+const viewRepository = (cwd: string, repo?: string) =>
   Effect.flatMap(Effect.service(Gh), (gh) =>
     gh.json(
-      ["repo", "view", "--json", "nameWithOwner"],
-      Schema.Struct({ nameWithOwner: Schema.String }),
+      ["repo", "view", ...(repo === undefined ? [] : [repo]), "--json", "url"],
+      Schema.Struct({ url: Schema.String }),
       { cwd },
     ),
-  ).pipe(Effect.map((repo) => repo.nameWithOwner));
+  ).pipe(
+    Effect.map(({ url }) => url.replace(/^https:\/\/(github\.com\/)?/, "")),
+  );
+
+/** The session directory's repository, as gh sees it (its remotes and default). */
+const currentRepository = (cwd: string) => viewRepository(cwd);
+
+/**
+ * The current name of a repository a write was given. GitHub follows an old name
+ * to its new owner, so the permission and the write both use this one.
+ */
+const canonicalRepository = (cwd: string, repo: string) =>
+  viewRepository(cwd, repo).pipe(
+    Effect.mapError(
+      (error) =>
+        new Tool.Error({
+          message: `Could not read ${repo}, so the permission can't name where this would write. ${toGhError(error).message}`,
+          error,
+        }),
+    ),
+  );
 
 const WithRepository = Schema.Struct({ repo: Schema.String });
 
@@ -322,8 +342,68 @@ const botSettings = (bot: BotConfig) =>
         : Effect.succeed(settings),
   });
 
+/**
+ * [HOST/]OWNER/REPO. A host has a dot or a port, so it can't read as an owner,
+ * and neither name can be `..`, which would address another repository.
+ */
+const repositoryName =
+  /^(?:(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?|[A-Za-z0-9-]+:\d+)\/)?[A-Za-z0-9_-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+
+const checkRepository = (repo: string) =>
+  repositoryName.test(repo)
+    ? Effect.succeed(repo)
+    : Effect.fail(
+        new Tool.Error({
+          message: `Not a repository: ${repo}. Pass [HOST/]OWNER/REPO`,
+        }),
+      );
+
+/** The repository an issue, pull request or discussion URL names, and its number, parsed as the SDK parses it. */
+const linked = (reference: number | string) => {
+  const match =
+    /^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/(?:issues|pull|discussions)\/(\d+)(?:[/?#].*)?$/.exec(
+      String(reference),
+    );
+
+  if (match === null) return undefined;
+
+  const [, host = "", path = "", number = ""] = match;
+
+  return {
+    repo: host === "github.com" ? path : `${host}/${path}`,
+    number: Number(number),
+  };
+};
+
+const sameRepository = (one: string, other: string) => {
+  const key = (repo: string) =>
+    repo.toLowerCase().replace(/^github\.com\//, "");
+
+  return key(one) === key(other);
+};
+
+/** The repository a call writes to, refusing a `repo` that names a different one. */
+const agreeing = (found: string, named: string | undefined, what: string) => {
+  if (named === undefined) return checkRepository(found);
+
+  return sameRepository(found, named)
+    ? Effect.succeed(named)
+    : Effect.fail(
+        new Tool.Error({
+          message: `${what} is in ${found}, not ${named}. Pass repo as ${found}, or leave it out`,
+        }),
+      );
+};
+
+/** The fields that decide where a call writes, beside `repo`. */
+const WithTargets = Schema.Struct({
+  number: Schema.optionalKey(Schema.Union([Schema.Int, Schema.String])),
+  uploadRepository: Schema.optionalKey(Schema.String),
+  attachments: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+});
+
 /** Define a gh tool, resolving its repository before the permission check so the prompt can name it. */
-const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
+const ghTool = <S extends Schema.Struct<InputFields>, A, E, P = never>(tool: {
   readonly name: string;
   readonly description: string;
   readonly access: ToolAccess;
@@ -337,12 +417,38 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
   readonly classify?: (
     input: S["Type"],
     cwd: string,
-  ) => Effect.Effect<Classified, Tool.Error | Graphql.ParseError, Gh>;
+  ) => Effect.Effect<
+    // `input` replaces the call's, so the run acts on what was classified
+    Classified & { readonly input?: S["Type"] },
+    Tool.Error | Graphql.ParseError,
+    Gh
+  >;
   /** The permission resource after the tool id; the repository when unset. */
   readonly resource?: (input: S["Type"], repo: string) => string | undefined;
+  /** The repository the call writes to, for tools where `repo` doesn't decide it. */
+  readonly target?: (
+    input: S["Type"],
+    call: { readonly cwd: string; readonly named: string | undefined },
+  ) => Effect.Effect<string, unknown, Services>;
+  /**
+   * What the call acts on that could change before it runs, read once so the
+   * permission and the write can't disagree. Keep it above `also` and `run`,
+   * which take their type from it.
+   */
+  readonly pin?: (
+    input: S["Type"],
+    call: GhCall,
+  ) => Effect.Effect<P, unknown, Services>;
+  /** Other repositories the call writes to, each of which needs permission too. */
+  readonly also?: (
+    input: S["Type"],
+    call: GhCall,
+    pinned: P | undefined,
+  ) => Effect.Effect<ReadonlyArray<string>, unknown, Services>;
   readonly run: (
     input: S["Type"],
     call: GhCall,
+    pinned: P | undefined,
   ) => Effect.Effect<A, E, Services>;
 }): ClientTool => {
   const text = withTextFiles(tool.input);
@@ -391,43 +497,165 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
                 ),
                 Effect.flatMap((decoded: S["Type"]) =>
                   Effect.gen(function* () {
-                    const given = Option.getOrUndefined(
+                    const named = Option.getOrUndefined(
                       Option.map(
                         Schema.decodeUnknownOption(WithRepository)(decoded),
                         (input) => input.repo,
                       ),
                     );
 
+                    const writes = tool.access === "write";
+
+                    const fields = Option.getOrUndefined(
+                      Schema.decodeUnknownOption(WithTargets)(decoded),
+                    );
+
+                    // Reads too: only the last two parts of a longer path are kept
+                    if (named !== undefined) yield* checkRepository(named);
+
+                    if (fields?.uploadRepository !== undefined)
+                      yield* checkRepository(fields.uploadRepository);
+
                     const mode = tool.repo ?? "resolve";
 
+                    const current = (repo: string) =>
+                      writes
+                        ? canonicalRepository(directory, repo)
+                        : Effect.succeed(repo);
+
+                    const repoName =
+                      named === undefined ? undefined : yield* current(named);
+
+                    // The bot's own uploadRepository comes from the plugin's options
+                    const passed =
+                      given.uploadRepository === undefined
+                        ? undefined
+                        : fields?.uploadRepository;
+
+                    const uploadName =
+                      passed === undefined ? undefined : yield* current(passed);
+
+                    // A URL names its own repository, which gh writes to whatever `repo` says
+                    const url =
+                      writes &&
+                      mode !== "none" &&
+                      Predicate.isString(fields?.number) &&
+                      /^https?:/.test(fields.number)
+                        ? fields.number
+                        : undefined;
+
+                    const link = url === undefined ? undefined : linked(url);
+
+                    if (url !== undefined && link === undefined)
+                      return yield* new Tool.Error({
+                        message: `Not a pull request URL: ${url}`,
+                      });
+
+                    // The number goes on alone, so nothing after this can act on the URL's repository
+                    const checked = {
+                      ...decoded,
+                      ...(link !== undefined && { number: link.number }),
+                      ...(repoName !== undefined && { repo: repoName }),
+                      ...(uploadName !== undefined && {
+                        uploadRepository: uploadName,
+                      }),
+                    };
+
                     const repo =
-                      mode === "none"
-                        ? ""
-                        : (given ??
-                          (mode === "resolve"
-                            ? yield* currentRepository(directory)
-                            : yield* currentRepository(directory).pipe(
-                                Effect.orElseSucceed(() => ""),
-                              )));
+                      tool.target !== undefined
+                        ? yield* tool
+                            .target(checked, {
+                              cwd: directory,
+                              named: repoName,
+                            })
+                            .pipe(Effect.provide(ghLayer))
+                        : link !== undefined
+                          ? yield* agreeing(
+                              yield* current(link.repo),
+                              repoName,
+                              `${url}`,
+                            )
+                          : mode === "none"
+                            ? ""
+                            : (repoName ??
+                              (mode === "resolve"
+                                ? yield* currentRepository(directory)
+                                : yield* currentRepository(directory).pipe(
+                                    Effect.orElseSucceed(() => ""),
+                                  )));
 
                     const classified =
                       tool.classify === undefined
                         ? undefined
-                        : yield* tool.classify(decoded, directory);
+                        : yield* tool.classify(checked, directory);
 
                     const call = { cwd: directory, repo };
+
+                    const pinned =
+                      tool.pin === undefined
+                        ? undefined
+                        : yield* tool
+                            .pin(checked, call)
+                            .pipe(Effect.provide(ghLayer));
+
+                    const referenced =
+                      tool.also === undefined
+                        ? []
+                        : yield* tool
+                            .also(checked, call, pinned)
+                            .pipe(Effect.provide(ghLayer));
+
+                    const attaches = (fields?.attachments?.length ?? 0) > 0;
+
+                    // Without uploadRepository, attachments go to a fork when the repository can't take them
+                    const unnamed =
+                      attaches &&
+                      repo !== "" &&
+                      fields?.uploadRepository === undefined &&
+                      "uploadRepository" in tool.input.fields;
+
+                    const chosen =
+                      unnamed && settings === undefined
+                        ? yield* uploadTarget(repo).pipe(
+                            Effect.provide(ghLayer),
+                          )
+                        : undefined;
+
+                    // Whether the bot can push isn't readable without its token, so its fork is always named
+                    const botFork =
+                      unnamed && settings !== undefined
+                        ? onHost(
+                            repo,
+                            `${settings.login}/${repo.split("/").at(-1)}`,
+                          )
+                        : undefined;
+
+                    const uploads = attaches
+                      ? [uploadName, chosen, botFork]
+                      : [];
+
+                    const also = yield* Effect.forEach(
+                      [...referenced, ...uploads].filter(Predicate.isString),
+                      checkRepository,
+                    );
+
+                    const acted = {
+                      ...(classified?.input ?? checked),
+                      // The upload goes where the permission said it would
+                      ...(chosen !== undefined && { uploadRepository: chosen }),
+                    };
 
                     // Only the write itself runs as the bot; finding the repository above only reads
                     const run =
                       settings === undefined
                         ? tool
-                            .run(decoded, call)
+                            .run(acted, call, pinned)
                             .pipe(
                               Effect.provide(ghLayer),
                               Effect.mapError(toGhError),
                             )
                         : assertBot(settings).pipe(
-                            Effect.andThen(tool.run(decoded, call)),
+                            Effect.andThen(tool.run(acted, call, pinned)),
                             Effect.provide(botLayer(settings)),
                             Effect.mapError(toGhError),
                           );
@@ -435,11 +663,14 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E>(tool: {
                     return {
                       access: classified?.access,
                       actor: settings === undefined ? undefined : "bot",
+                      also: [...new Set(also)].filter(
+                        (other) => !sameRepository(other, repo),
+                      ),
                       resource:
                         classified?.resource ??
                         (tool.resource === undefined
                           ? repo || undefined
-                          : tool.resource(decoded, repo)),
+                          : tool.resource(acted, repo)),
                       summary: `${tool.name}${repo ? ` ${repo}` : ""}${settings === undefined ? "" : ` as ${settings.login}`}\n${preview(input)}`,
                       run: run.pipe(
                         Effect.map((output) =>
@@ -549,6 +780,13 @@ const restTarget = (repo: string) => {
     : { path: repo };
 };
 
+/** OWNER/REPO on the same host as `repo`. */
+const onHost = (repo: string, name: string) => {
+  const { hostname } = restTarget(repo);
+
+  return hostname === undefined ? name : `${hostname}/${name}`;
+};
+
 /** A REST request under `repos/OWNER/REPO` of [HOST/]OWNER/REPO; `path` follows the repository, such as `/forks`. */
 const repoRequest = (
   repo: string,
@@ -613,18 +851,6 @@ const explainRefusal = <E>(
       ),
     ),
   );
-};
-
-/** A pull request URL names its own repository, which wins over the call's. */
-const selectedRepository = (selected: number | string, call: GhCall) => {
-  const [, host, path] =
-    /^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/(?:pull|issues)\//.exec(
-      String(selected),
-    ) ?? [];
-
-  if (path === undefined) return call.repo;
-
-  return host === "github.com" ? path : `${host}/${path}`;
 };
 
 const RepositoryResponse = Schema.Struct({
@@ -909,12 +1135,18 @@ const uploadTarget = Effect.fn("gh.uploadTarget")(function* (repo: string) {
 
   if (target.permissions?.push === true || target.private) return repo;
 
+  const { hostname } = restTarget(repo);
+
   const user = yield* Api.json(
-    { endpoint: "user", method: "GET" },
+    {
+      endpoint: "user",
+      method: "GET",
+      ...(hostname !== undefined && { hostname }),
+    },
     Schema.Struct({ login: Schema.String }),
   );
 
-  return `${user.login}/${target.name}`;
+  return onHost(repo, `${user.login}/${target.name}`);
 });
 
 const escapeRegExp = (text: string) =>
@@ -974,6 +1206,100 @@ const attachOne = (
   attach([text], attachments, call, upload).pipe(
     Effect.map((texts) => texts[0] ?? text),
   );
+
+/** Review threads and discussion comments, by node ID. */
+const NodeRepository = Schema.Struct({
+  node: Schema.NullOr(
+    Schema.Struct({
+      repository: Schema.optionalKey(
+        Schema.Struct({ nameWithOwner: Schema.String }),
+      ),
+      discussion: Schema.optionalKey(
+        Schema.Struct({
+          repository: Schema.Struct({ nameWithOwner: Schema.String }),
+        }),
+      ),
+    }),
+  ),
+});
+
+/** The repository holding a review thread or discussion comment, which a write to its node ID lands in. */
+const nodeTarget = (id: string, named: string | undefined, what: string) =>
+  Graphql.query(
+    "query($id:ID!){node(id:$id){...on PullRequestReviewThread{repository{nameWithOwner}}...on DiscussionComment{discussion{repository{nameWithOwner}}}}}",
+    { id },
+    NodeRepository,
+  ).pipe(
+    Effect.flatMap(({ node }) => {
+      const found = node?.repository ?? node?.discussion?.repository;
+
+      return found === undefined
+        ? Effect.fail(
+            new Tool.Error({ message: `${id} isn't ${what.toLowerCase()}` }),
+          )
+        : agreeing(found.nameWithOwner, named, what);
+    }),
+  );
+
+/** The other repositories that issue URLs in a call's relationships name. */
+const referencedRepositories = (
+  references: ReadonlyArray<number | string | undefined>,
+  cwd: string,
+) =>
+  Effect.forEach(
+    [
+      ...new Set(
+        references.flatMap((reference) => {
+          const found = reference === undefined ? undefined : linked(reference);
+
+          return found === undefined ? [] : [found.repo];
+        }),
+      ),
+    ],
+    (repo) =>
+      checkRepository(repo).pipe(
+        Effect.andThen(canonicalRepository(cwd, repo)),
+      ),
+  );
+
+/**
+ * Refuse a pull request URL outside the checkout's repository, which a stack
+ * tool's resource, naming only the directory, wouldn't show.
+ */
+const insideCheckout = (
+  references: ReadonlyArray<number | string>,
+  cwd: string,
+) =>
+  Effect.gen(function* () {
+    const urls = references.flatMap((reference) => {
+      const item = String(reference);
+
+      return /^https?:/.test(item) ? [item] : [];
+    });
+
+    if (urls.length === 0) return [];
+
+    const current = yield* currentRepository(cwd);
+
+    for (const item of urls) {
+      const found = linked(item);
+
+      if (found === undefined || !sameRepository(found.repo, current))
+        return yield* new Tool.Error({
+          message: `${item} isn't a pull request in ${current}, the checkout's repository`,
+        });
+    }
+
+    return [];
+  });
+
+/** A comment posted with a close or reopen shows in the resource, apart from the change alone. */
+const withComment = (
+  input: { readonly comment?: string | undefined },
+  repo: string,
+) =>
+  // Ahead of the repository, so a rule ending in * after an owner can't cover a comment
+  input.comment === undefined ? repo : `comment ${repo}`;
 
 const postComment = (repo: string, issue: number, text: string) =>
   Api.json(
@@ -1260,6 +1586,8 @@ const stackTool = <
   readonly timeout?: Duration.Input;
   readonly input: S;
   readonly resource?: (input: S["Type"]) => string | undefined;
+  /** Pull request URLs among the inputs, which must be in the checkout's repository. */
+  readonly links?: (input: S["Type"]) => ReadonlyArray<number | string>;
   readonly run: (
     input: S["Type"],
     options: { readonly cwd: string },
@@ -1276,6 +1604,8 @@ const stackTool = <
       [input.directory ?? "session", tool.resource?.(input)]
         .filter(Predicate.isString)
         .join(" "),
+    also: (input, call) =>
+      insideCheckout(tool.links?.(input) ?? [], input.directory ?? call.cwd),
     run: (input, call) =>
       withStackReason(tool.run(input, { cwd: input.directory ?? call.cwd })),
   });
@@ -1373,6 +1703,7 @@ const stackTools: readonly ClientTool[] = [
       }),
     }),
     resource: (input) => String(input.target),
+    links: (input) => [input.target],
     run: (input, options) =>
       Stack.checkoutPath(input.target, options).pipe(
         Effect.map((path) => ({ path })),
@@ -1524,6 +1855,7 @@ const stackTools: readonly ClientTool[] = [
       remote: stackRemote,
       atomic: stackAtomic,
     }),
+    links: (input) => input.items,
     run: (input, options) => Stack.link(input, options),
   }),
   stackTool({
@@ -2455,7 +2787,7 @@ export const tools: readonly ClientTool[] = [
                   "does not have the correct permissions to execute",
                 ),
               )
-                ? explainRefusal(selectedRepository(selected, call), error, {
+                ? explainRefusal(call.repo, error, {
                     refused: "to mark the pull request ready",
                     advice: [
                       "Repositories can count drafts towards the cap, so don't retry: wait for one of them to merge or close.",
@@ -2479,8 +2811,31 @@ export const tools: readonly ClientTool[] = [
       comment: Schema.optionalKey(Schema.String),
       deleteBranch: Schema.optionalKey(Schema.Boolean),
     }),
-    run: (input, call) =>
-      pullSelector(input.number, call).pipe(
+    resource: withComment,
+    // A branch's newest pull request can change while the prompt waits
+    pin: (input, call) => pullSelector(input.number, call),
+    also: (input, call, pinned) =>
+      Effect.gen(function* () {
+        if (!input.deleteBranch) return [];
+
+        const selected = yield* pullSelector(pinned ?? input.number, call);
+
+        // A fork's branch is deleted in the fork
+        const { head } = yield* Api.json(
+          repoRequest(call.repo, `/pulls/${selected}`, { method: "GET" }),
+          Schema.Struct({
+            head: Schema.Struct({
+              repo: Schema.NullOr(Schema.Struct({ full_name: Schema.String })),
+            }),
+          }),
+        );
+
+        return head.repo === null
+          ? []
+          : [onHost(call.repo, head.repo.full_name)];
+      }),
+    run: (input, call, pinned) =>
+      pullSelector(pinned ?? input.number, call).pipe(
         Effect.flatMap((selected) =>
           PullRequest.close(selected, {
             repository: call.repo,
@@ -2499,6 +2854,7 @@ export const tools: readonly ClientTool[] = [
       number: selector,
       comment: Schema.optionalKey(Schema.String),
     }),
+    resource: withComment,
     run: (input, call) =>
       pullSelector(input.number, call).pipe(
         Effect.flatMap((selected) =>
@@ -2702,13 +3058,15 @@ export const tools: readonly ClientTool[] = [
     input: Schema.Struct({
       repo: Schema.optionalKey(Schema.String).annotate({
         description:
-          "The pull request's OWNER/REPO, for uploading attachments. Defaults to the session directory's",
+          "The thread's OWNER/REPO; the thread decides it, so leave it out",
       }),
       threadId: Schema.String,
       body: body("reply"),
       attachments: Attachments,
       uploadRepository,
     }),
+    target: (input, call) =>
+      nodeTarget(input.threadId, call.named, "A review thread"),
     run: (input, call) =>
       attachOne(
         input.body,
@@ -2727,6 +3085,7 @@ export const tools: readonly ClientTool[] = [
     access: "write",
     repo: "none",
     input: Schema.Struct({ threadId: Schema.String }),
+    target: (input) => nodeTarget(input.threadId, undefined, "A review thread"),
     run: (input) => Review.resolve({ threadId: input.threadId }),
   }),
   ghTool({
@@ -2735,6 +3094,7 @@ export const tools: readonly ClientTool[] = [
     access: "write",
     repo: "none",
     input: Schema.Struct({ threadId: Schema.String }),
+    target: (input) => nodeTarget(input.threadId, undefined, "A review thread"),
     run: (input) => Review.unresolve({ threadId: input.threadId }),
   }),
   ghTool({
@@ -2788,6 +3148,11 @@ export const tools: readonly ClientTool[] = [
       attachments: Attachments,
       uploadRepository,
     }),
+    also: (input, call) =>
+      referencedRepositories(
+        [input.parent, ...(input.blockedBy ?? []), ...(input.blocking ?? [])],
+        call.cwd,
+      ),
     run: (
       { body: issueBody, attachments, uploadRepository: upload, ...input },
       call,
@@ -2838,9 +3203,48 @@ export const tools: readonly ClientTool[] = [
       attachments: Attachments,
       uploadRepository,
     }),
+    pin: (input, call) =>
+      input.removeParent
+        ? Api.json(
+            repoRequest(call.repo, `/issues/${input.number}/parent`, {
+              method: "GET",
+            }),
+            Schema.Struct({
+              number: Schema.Int,
+              repository_url: Schema.String,
+            }),
+          ).pipe(
+            Effect.map((parent) => ({
+              number: parent.number,
+              repo: onHost(
+                call.repo,
+                parent.repository_url.split("/").slice(-2).join("/"),
+              ),
+            })),
+          )
+        : Effect.succeed(undefined),
+    also: (input, call, parent) =>
+      referencedRepositories(
+        [
+          input.parent,
+          ...(input.addSubIssues ?? []),
+          ...(input.removeSubIssues ?? []),
+          ...(input.addBlockedBy ?? []),
+          ...(input.removeBlockedBy ?? []),
+          ...(input.addBlocking ?? []),
+          ...(input.removeBlocking ?? []),
+        ],
+        call.cwd,
+      ).pipe(
+        // The parent being left can be in another repository too
+        Effect.map((named) =>
+          parent === undefined ? named : [...named, parent.repo],
+        ),
+      ),
     run: (
       { number: issue, attachments, uploadRepository: upload, ...input },
       call,
+      parent,
     ) =>
       Effect.gen(function* () {
         const text =
@@ -2878,7 +3282,20 @@ export const tools: readonly ClientTool[] = [
           "addAssignees",
           "removeAssignees",
           "milestone",
+          "removeParent",
         ]);
+
+        // Detach from the parent the permission named, which fails if it's no longer the parent
+        if (parent !== undefined) {
+          const { path, hostname } = restTarget(call.repo);
+
+          yield* Issue.edit(parent.number, {
+            repo: parent.repo,
+            removeSubIssues: [
+              `https://${hostname ?? "github.com"}/${path}/issues/${issue}`,
+            ],
+          });
+        }
 
         yield* Issue.edit(issue, {
           ...rest,
@@ -3092,6 +3509,7 @@ export const tools: readonly ClientTool[] = [
       reason: Schema.optionalKey(Schema.Literals(["completed", "not planned"])),
       comment: Schema.optionalKey(Schema.String),
     }),
+    resource: withComment,
     run: ({ number: issue, ...input }, call) =>
       Issue.close(issue, { ...input, repo: call.repo }),
   }),
@@ -3104,6 +3522,7 @@ export const tools: readonly ClientTool[] = [
       number: number("issue"),
       comment: Schema.optionalKey(Schema.String),
     }),
+    resource: withComment,
     run: ({ number: issue, ...input }, call) =>
       Issue.reopen(issue, { ...input, repo: call.repo }),
   }),
@@ -3124,6 +3543,12 @@ export const tools: readonly ClientTool[] = [
       attachments: Attachments,
       uploadRepository,
     }),
+    target: (input, call) =>
+      input.replyTo !== undefined
+        ? nodeTarget(input.replyTo, call.named, "A discussion comment")
+        : call.named !== undefined
+          ? Effect.succeed(call.named)
+          : currentRepository(call.cwd),
     run: (input, call) =>
       attachOne(
         input.body,
@@ -3471,6 +3896,14 @@ export const tools: readonly ClientTool[] = [
       }),
       defaultBranchOnly: Schema.optionalKey(Schema.Boolean),
     }),
+    also: (input, call) =>
+      Effect.succeed(
+        input.organization === undefined
+          ? []
+          : [
+              `${input.organization}/${input.name ?? call.repo.split("/").at(-1)}`,
+            ],
+      ),
     run: (input, call) =>
       Api.json(
         repoRequest(call.repo, "/forks", {
@@ -3556,22 +3989,24 @@ export const tools: readonly ClientTool[] = [
       alt: Schema.optionalKey(Schema.String),
       uploadRepository,
     }),
+    // The upload lands in uploadRepository, or your fork of a public repository you can't push to
+    target: (input, call) =>
+      input.uploadRepository !== undefined
+        ? Effect.succeed(input.uploadRepository)
+        : (call.named !== undefined
+            ? Effect.succeed(call.named)
+            : currentRepository(call.cwd)
+          ).pipe(Effect.flatMap(uploadTarget)),
     run: (input, call) =>
       Effect.gen(function* () {
-        const target =
-          input.uploadRepository ??
-          (yield* uploadTarget(
-            call.repo || (yield* currentRepository(call.cwd)),
-          ));
-
         const url = yield* Attachment.upload({
-          repository: target,
+          repository: call.repo,
           path: resolve(call.cwd, input.path),
         });
 
         return {
           url,
-          repository: target,
+          repository: call.repo,
           markdown: Attachment.markdownLink(input.path, input.alt ?? "", url),
         };
       }),
@@ -3609,26 +4044,29 @@ export const tools: readonly ClientTool[] = [
     classify: (input, cwd) => {
       const method = input.method ?? "GET";
 
-      return fillEndpoint(input.endpoint, cwd).pipe(
-        Effect.flatMap(endpointPattern),
-        Effect.filterOrFail(
-          (pattern) => !/^(?:[^/]+\/)?(?:api\/)?graphql$/.test(pattern),
-          () => new Tool.Error({ message: "Use the graphql tool for GraphQL" }),
-        ),
-        Effect.map((pattern): Classified => ({
-          access: method === "GET" || method === "HEAD" ? "read" : "write",
+      return Effect.gen(function* () {
+        const endpoint = yield* fillEndpoint(input.endpoint, cwd);
+        const pattern = yield* endpointPattern(endpoint);
+
+        if (/^(?:[^/]+\/)?(?:api\/)?graphql$/.test(pattern))
+          return yield* new Tool.Error({
+            message: "Use the graphql tool for GraphQL",
+          });
+
+        const access: ToolAccess =
+          method === "GET" || method === "HEAD" ? "read" : "write";
+
+        // The placeholders are filled once, so the request goes where the permission said
+        return {
+          access,
           resource: `${method} ${pattern}`,
-        })),
-        Effect.mapError(toGhError),
-      );
-    },
-    run: ({ paginate, body: requestBody, ...input }, call) =>
-      Effect.gen(function* () {
-        const request = {
-          ...input,
-          endpoint: yield* fillEndpoint(input.endpoint, call.cwd),
-          method: input.method ?? "GET",
+          input: { ...input, endpoint },
         };
+      }).pipe(Effect.mapError(toGhError));
+    },
+    run: ({ paginate, body: requestBody, ...input }) =>
+      Effect.gen(function* () {
+        const request = { ...input, method: input.method ?? "GET" };
 
         if (paginate && requestBody === undefined && request.method === "GET")
           return yield* Api.pages(

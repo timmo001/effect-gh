@@ -68,18 +68,20 @@ export default Plugin.define({
         actor: PreparedCall["actor"],
         call: Tool.Context,
         target: string,
+        others: readonly string[],
         command: string,
       ) => {
         if (access !== "write") return Effect.void;
 
-        const resource = `${namespace}_${target}`;
+        const targets = [target, ...others];
+        const resources = targets.map((entry) => `${namespace}_${entry}`);
 
         return context.permission.assert({
           sessionID: call.sessionID,
           agent: call.agent,
-          action: `${namespace}.${actor === "bot" ? "bot" : "write"} ${target}`,
-          resources: [resource],
-          save: [resource],
+          action: `${namespace}.${actor === "bot" ? "bot" : "write"} ${targets.join(", ")}`,
+          resources,
+          save: resources,
           metadata: { command },
           source: { type: "tool", messageID: call.messageID, id: call.id },
         });
@@ -104,6 +106,7 @@ export default Plugin.define({
               prepared.actor,
               call,
               target,
+              (prepared.also ?? []).map((other) => `${tool.name} ${other}`),
               prepared.summary,
             );
 

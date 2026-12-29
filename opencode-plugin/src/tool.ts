@@ -123,6 +123,8 @@ export interface PreparedCall {
   readonly summary: string;
   /** A pattern appended to the tool id as the permission resource, so "always allow" covers calls of the same shape. */
   readonly resource?: string | undefined;
+  /** Further repositories the call writes to, each asked for as this tool's resource for it. */
+  readonly also?: ReadonlyArray<string> | undefined;
   /** This call's access, when the tool's depends on its input, such as an API method. */
   readonly access?: ToolAccess | undefined;
   /** Who the call acts as, when it isn't the signed-in user. */

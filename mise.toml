@@ -143,8 +143,8 @@ description = "Stop the background docs dev server"
 run = "pitchfork stop docs"
 
 [tasks.test]
-description = "Run SDK contract tests"
-depends = ["install"]
+description = "Run SDK contract tests and the OpenCode plugin's tests"
+depends = ["install", "install:plugin"]
 run = "bun run test"
 
 [tasks.build]

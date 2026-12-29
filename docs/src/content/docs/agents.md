@@ -17,6 +17,17 @@ Or import the complete `skills/effect-gh/` directory unchanged into your skill c
 
 `opencode-plugin/` ships the SDK as OpenCode's `gh` Code Mode namespace, so an agent can call typed GitHub tools instead of the `gh` CLI.
 
+### Permission rules
+
+A call that writes asks for `gh.write` with a resource naming the tool and what it acts on, such as `gh_issue_close owner/repo`. Calls that only read don't ask.
+
+- The repository is the one written to. A pull request URL names its own, and a `repo` that disagrees with it is refused. Review threads and discussion replies are named after the repository they're in.
+- A renamed or transferred repository is named, and written to, under its current name. A repository that can't be read is refused before anything is asked.
+- A repository on another host keeps the host, such as `ghe.example.com/owner/repo`. `repo` takes only `OWNER/REPO` or `HOST/OWNER/REPO`.
+- A call that reaches further repositories asks for each as well: issue relationships given as URLs, the parent `issue_edit` removes, the fork `pr_close` deletes a branch in, where attachments are uploaded when that isn't the repository itself, and `repo_fork` into an organisation. With `as: "bot"` and no `uploadRepository`, attachments ask for the bot's fork.
+- `issue_close`, `issue_reopen`, `pr_close` and `pr_reopen` put `comment` before the repository when they post one, such as `gh_issue_close comment owner/repo`.
+- Some tools add more after the repository, such as the merge method for `pr_merge`. `stack_*` tools name the checkout's directory rather than a repository, and `graphql` names the mutation's fields.
+
 ### Posting as a bot
 
 `pr_comment`, `pr_review`, `review_thread_reply`, `issue_comment`, `discussion_comment` and `comment_edit` take `as: "bot"` to post as a bot account instead of you. Agents should pass it only when you ask for a post to come from the bot, and post as you otherwise. Set the bot up in the plugin's options in your OpenCode config:
