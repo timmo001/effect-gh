@@ -13,6 +13,9 @@ case "$*" in
   "repo view --json url") echo '{"url":"https://ghe.example.com/owner/repo"}' ;;
   "repo view owner/old --json url") echo '{"url":"https://github.com/other/new"}' ;;
   "repo view owner/gone --json url") echo 'Not found' >&2; exit 1 ;;
+  "repo view github.com/owner/old --json url") echo '{"url":"https://github.com/other/new"}' ;;
+  "repo view github.com/owner/gone --json url") echo 'Not found' >&2; exit 1 ;;
+  "repo view github.com/OWNER/Project --json url") echo '{"url":"https://github.com/owner/project"}' ;;
   "repo view "*/*/*) printf '{"url":"https://%s"}\\n' "$3" ;;
   "repo view "*) printf '{"url":"https://github.com/%s"}\\n' "$3" ;;
   *) exit 1 ;;
@@ -189,6 +192,82 @@ describe("repositories a write reaches", () => {
         await prepare("issue_close", { repo: "owner/gone", number: 1 }),
       ),
     ).toBe(true);
+  });
+
+  const post = (endpoint: string) =>
+    resource("api", { endpoint, method: "POST" });
+
+  test("api writes name another case or an encoded letter as GitHub does", async () => {
+    expect(await post("repos/OWNER/Project/labels")).toBe(
+      "POST repos/owner/project/labels",
+    );
+    expect(await post("repos/owner/%70roject")).toBe(
+      "POST repos/owner/project",
+    );
+    expect(
+      await post("https://api.github.com/repos/OWNER/Project/labels/"),
+    ).toBe("POST repos/owner/project/labels/");
+    expect(
+      await post(
+        "https://uploads.github.com/repos/OWNER/Project/releases/1/assets",
+      ),
+    ).toBe(
+      "POST uploads.github.com/repos/owner/project/releases/{number}/assets",
+    );
+  });
+
+  test("api writes to an old name, and are sent to, the current one", async () => {
+    const call = await prepared("api", {
+      endpoint: "repos/owner/old/issues/1/labels?per_page=1",
+      method: "POST",
+    });
+
+    expect(call.resource).toBe("POST repos/other/new/issues/{number}/labels");
+
+    const requests = rest({});
+
+    await Effect.runPromise(Effect.result(call.run));
+
+    expect(requests).toEqual(["POST /repos/other/new/issues/1/labels"]);
+  });
+
+  test("api keeps reserved characters encoded", async () => {
+    expect(
+      await post("repos/owner/project/labels/good%20first%20issue%2A%252e"),
+    ).toBe("POST repos/owner/project/labels/good%20first%20issue%2A%252e");
+  });
+
+  test("api refuses a write it can't name, before asking", async () => {
+    for (const endpoint of [
+      "repos/owner%2Fproject/labels",
+      "repos/owner%2Fproject",
+      "repos/owner/project%2Flabels",
+      "repos/owner//project/labels",
+      "repos//owner/project/labels",
+      "repos/owner/project//labels",
+      "repos/owner/gone/labels",
+    ])
+      expect(
+        Result.isFailure(await prepare("api", { endpoint, method: "DELETE" })),
+      ).toBe(true);
+  });
+
+  test("api reads look nothing up, and only decode what means the same", async () => {
+    expect(
+      await resource("api", { endpoint: "repos/owner/gone/l%61bels" }),
+    ).toBe("GET repos/owner/gone/labels");
+    expect(await resource("api", { endpoint: "repos/OWNER/Project//x" })).toBe(
+      "GET repos/OWNER/Project//x",
+    );
+    expect(
+      await resource("api", { endpoint: "repos/owner%2Fproject/labels" }),
+    ).toBe("GET repos/owner%2Fproject/labels");
+  });
+
+  test("api names another host", async () => {
+    expect(
+      await post("https://ghe.example.com/repos/OWNER/Project/labels"),
+    ).toBe("POST ghe.example.com/repos/OWNER/Project/labels");
   });
 
   test("the checkout's repository keeps its host", async () => {

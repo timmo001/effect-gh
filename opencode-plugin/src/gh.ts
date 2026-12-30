@@ -1324,12 +1324,19 @@ const fillEndpoint = (endpoint: string, cwd: string) =>
       )
     : Effect.succeed(endpoint);
 
+/** A path with its encoded unreserved characters decoded, once, since they mean the same either way. */
+const decodeUnreserved = (path: string) =>
+  path.replace(/%([0-9a-f]{2})/gi, (encoded, hex: string) => {
+    const character = String.fromCharCode(Number.parseInt(hex, 16));
+
+    return /[A-Za-z0-9._~-]/.test(character) ? character : encoded;
+  });
+
 /**
- * An API endpoint's path with numbers and SHAs as placeholders, so "always allow" covers its shape
- * in the repository it names and no other. Parsed as the request will be, so `..` can't name one
- * repository and reach another.
+ * An API endpoint's URL, parsed as the request will be, so `..` can't name one repository and reach
+ * another, and its path as permission rules read it.
  */
-const endpointPattern = (endpoint: string) => {
+const parseEndpoint = (endpoint: string) => {
   const address = /^https?:\/\//.test(endpoint)
     ? endpoint
     : `https://api.github.com/${endpoint.replace(/^\/+/, "")}`;
@@ -1341,24 +1348,82 @@ const endpointPattern = (endpoint: string) => {
 
   const url = new URL(address);
 
-  // GitHub ignores extra leading slashes, and a saved * would match anything
-  const path = url.pathname.replace(/^\/+/, "").replaceAll("*", "%2A");
-
-  // Names and IDs can be all digits too, so they stay out of the placeholders
-  const [target = ""] =
-    /^(?:repos\/[^/]+\/[^/]+|(?:repositories|organizations|orgs|users)\/[^/]+)/.exec(
-      path,
-    ) ?? [];
-
-  const pattern = `${target}${path
-    .slice(target.length)
-    .replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/{sha}")
-    .replace(/\/\d+(?=\/|$)/g, "/{number}")}`;
-
-  return Effect.succeed(
-    url.host === "api.github.com" ? pattern : `${url.host}/${pattern}`,
-  );
+  // GitHub ignores extra leading slashes
+  return Effect.succeed({
+    url,
+    path: decodeUnreserved(url.pathname.replace(/^\/+/, "")),
+  });
 };
+
+// The hosts the token is sent to
+const githubHosts = new Set([
+  "api.github.com",
+  "uploads.github.com",
+  "github.com",
+]);
+
+/**
+ * A write's endpoint with its repository under the current name, so the permission and the request
+ * both use it: GitHub ignores case and follows old names, while rules match text exactly.
+ */
+const writeEndpoint = (endpoint: string, cwd: string) =>
+  Effect.gen(function* () {
+    const { url, path } = yield* parseEndpoint(endpoint);
+
+    if (path.includes("//"))
+      return yield* new Tool.Error({
+        message: `A write's endpoint can't have an empty segment: ${endpoint}`,
+      });
+
+    const [root, owner, name] = path.split("/");
+
+    if (root !== "repos") return endpoint;
+
+    if (owner?.includes("%") || name?.includes("%"))
+      return yield* new Tool.Error({
+        message: `A write's owner and repository can't be percent-encoded: ${endpoint}`,
+      });
+
+    if (!owner || !name || !githubHosts.has(url.host)) return endpoint;
+
+    yield* checkRepository(`${owner}/${name}`);
+
+    // Looked up on the host the request goes to, whatever gh's default host is
+    const current = yield* canonicalRepository(
+      cwd,
+      `github.com/${owner}/${name}`,
+    );
+
+    const rest = url.pathname.replace(/^\/+/, "").split("/").slice(3);
+    url.pathname = `/${["repos", restTarget(current).path, ...rest].join("/")}`;
+
+    return /^https?:\/\//.test(endpoint)
+      ? url.href
+      : `${url.pathname.slice(1)}${url.search}`;
+  });
+
+/**
+ * An API endpoint's path with numbers and SHAs as placeholders, so "always allow" covers its shape
+ * in the repository it names and no other.
+ */
+const endpointPattern = (endpoint: string) =>
+  Effect.map(parseEndpoint(endpoint), ({ url, path: decoded }) => {
+    // A saved * would match anything
+    const path = decoded.replaceAll("*", "%2A");
+
+    // Names and IDs can be all digits too, so they stay out of the placeholders
+    const [target = ""] =
+      /^(?:repos\/[^/]+\/[^/]+|(?:repositories|organizations|orgs|users)\/[^/]+)/.exec(
+        path,
+      ) ?? [];
+
+    const pattern = `${target}${path
+      .slice(target.length)
+      .replace(/\/[0-9a-f]{40}(?=\/|$)/g, "/{sha}")
+      .replace(/\/\d+(?=\/|$)/g, "/{number}")}`;
+
+    return url.host === "api.github.com" ? pattern : `${url.host}/${pattern}`;
+  });
 
 const prViewFields = [
   "number",
@@ -4045,16 +4110,20 @@ export const tools: readonly ClientTool[] = [
       const method = input.method ?? "GET";
 
       return Effect.gen(function* () {
-        const endpoint = yield* fillEndpoint(input.endpoint, cwd);
+        const access: ToolAccess =
+          method === "GET" || method === "HEAD" ? "read" : "write";
+
+        const filled = yield* fillEndpoint(input.endpoint, cwd);
+
+        const endpoint =
+          access === "write" ? yield* writeEndpoint(filled, cwd) : filled;
+
         const pattern = yield* endpointPattern(endpoint);
 
         if (/^(?:[^/]+\/)?(?:api\/)?graphql$/.test(pattern))
           return yield* new Tool.Error({
             message: "Use the graphql tool for GraphQL",
           });
-
-        const access: ToolAccess =
-          method === "GET" || method === "HEAD" ? "read" : "write";
 
         // The placeholders are filled once, so the request goes where the permission said
         return {
