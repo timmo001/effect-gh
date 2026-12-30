@@ -4113,6 +4113,16 @@ export const tools: readonly ClientTool[] = [
         const access: ToolAccess =
           method === "GET" || method === "HEAD" ? "read" : "write";
 
+        const override = Object.keys(input.headers ?? {}).find((header) =>
+          /^x-(?:http-)?method(?:-override)?$/i.test(header.trim()),
+        );
+
+        // The permission names the method, so a header can't ask for another one
+        if (override !== undefined)
+          return yield* new Tool.Error({
+            message: `Set method instead of the ${override} header`,
+          });
+
         const filled = yield* fillEndpoint(input.endpoint, cwd);
 
         const endpoint =

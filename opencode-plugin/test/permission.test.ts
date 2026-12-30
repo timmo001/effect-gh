@@ -252,6 +252,19 @@ describe("repositories a write reaches", () => {
       ).toBe(true);
   });
 
+  test("api refuses a header that asks for another method", async () => {
+    const call = (header: string) =>
+      prepare("api", {
+        endpoint: "repos/owner/project/labels",
+        method: "POST",
+        headers: { [header]: "DELETE" },
+      });
+
+    expect(Result.isFailure(await call("X-HTTP-Method-Override"))).toBe(true);
+    expect(Result.isFailure(await call("x-method-override"))).toBe(true);
+    expect(Result.isFailure(await call("X-GitHub-Api-Version"))).toBe(false);
+  });
+
   test("api reads look nothing up, and only decode what means the same", async () => {
     expect(
       await resource("api", { endpoint: "repos/owner/gone/l%61bels" }),
