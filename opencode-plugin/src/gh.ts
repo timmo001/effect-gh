@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { NodeServices } from "@effect/platform-node";
 import { Tool } from "@opencode/schema/tool";
@@ -79,6 +80,7 @@ import {
   type ClientTool,
   plain,
   type PreparedCall,
+  type ShownCall,
   strictInput,
   tailLines,
   type ToolAccess,
@@ -445,6 +447,12 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E, P = never>(tool: {
     call: GhCall,
     pinned: P | undefined,
   ) => Effect.Effect<ReadonlyArray<string>, unknown, Services>;
+  /** The whole call, with what `pin` read, for the permission to be shown with. */
+  readonly shown?: (
+    input: S["Type"],
+    call: GhCall,
+    pinned: P | undefined,
+  ) => ShownCall | undefined;
   readonly run: (
     input: S["Type"],
     call: GhCall,
@@ -672,6 +680,7 @@ const ghTool = <S extends Schema.Struct<InputFields>, A, E, P = never>(tool: {
                           ? repo || undefined
                           : tool.resource(acted, repo)),
                       summary: `${tool.name}${repo ? ` ${repo}` : ""}${settings === undefined ? "" : ` as ${settings.login}`}\n${preview(input)}`,
+                      shown: tool.shown?.(acted, call, pinned),
                       run: run.pipe(
                         Effect.map((output) =>
                           output === undefined ? { ok: true } : plain(output),
@@ -1122,6 +1131,141 @@ const uploadRepository = Schema.optionalKey(Schema.String).annotate({
 
 type AttachmentList = typeof Attachments.Type | undefined;
 
+/** An attachment, with its bytes when they were read before the permission check. */
+type Upload = NonNullable<AttachmentList>[number] & {
+  readonly bytes?: Uint8Array;
+};
+
+/** Read attachments before the permission check, so what it shows is what's uploaded. */
+const readAttachments = (attachments: AttachmentList, cwd: string) =>
+  Effect.forEach(attachments ?? [], (file) =>
+    Effect.flatMap(Effect.service(FileSystem.FileSystem), (fs) =>
+      fs.readFile(resolve(cwd, file.path)),
+    ).pipe(
+      Effect.map((bytes) => ({ ...file, bytes })),
+      Effect.mapError(
+        (error) =>
+          new Tool.Error({
+            message: `Could not read the attachment ${file.path}: ${error.message}`,
+            error,
+          }),
+      ),
+    ),
+  ).pipe(Effect.provide(NodeServices.layer));
+
+type ReadAttachments = Effect.Success<ReturnType<typeof readAttachments>>;
+
+/** A call's attachments as the permission shows them, with where they upload to. */
+const shownAttachments = (
+  attachments: ReadAttachments,
+  uploadRepository: string | undefined,
+) =>
+  attachments.length === 0
+    ? {}
+    : {
+        attachments: attachments.map(({ path, alt, bytes }) => ({
+          path,
+          alt,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+          size: bytes.byteLength,
+        })),
+        ...(uploadRepository !== undefined && { uploadRepository }),
+      };
+
+/** What `pin` read, which a tool with one always has by the time it runs. */
+const fixed = <P>(pinned: P | undefined) =>
+  pinned === undefined
+    ? Effect.fail(
+        new Tool.Error({
+          message: "The call wasn't read before the permission check",
+        }),
+      )
+    : Effect.succeed(pinned);
+
+/** The commit a branch is at on GitHub, or undefined when it isn't there. */
+const branchHead = (repo: string, branch: string) =>
+  Api.json(
+    repoRequest(
+      repo,
+      `/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`,
+      { method: "GET" },
+    ),
+    Schema.Struct({ object: Schema.Struct({ sha: Schema.String }) }),
+  ).pipe(
+    Effect.map(({ object }): string | undefined => object.sha),
+    Effect.catchTag("GitHubHttpError", (error) =>
+      error.status === 404 ? Effect.succeed(undefined) : Effect.fail(error),
+    ),
+  );
+
+const HeadRepository = Schema.Struct({
+  repository: Schema.Struct({
+    ref: Schema.NullOr(
+      Schema.Struct({
+        compare: Schema.Struct({
+          headTarget: Schema.Struct({
+            repository: Schema.Struct({ nameWithOwner: Schema.String }),
+          }),
+        }),
+      }),
+    ),
+  }),
+});
+
+/**
+ * The repository an OWNER:BRANCH head is in. A fork can be named differently
+ * from `repo`, so GitHub is asked which one it compares against.
+ */
+const headRepository = Effect.fn("gh.headRepository")(function* (
+  repo: string,
+  base: string,
+  head: string,
+) {
+  const target = restTarget(repo);
+  const [owner = "", name = ""] = target.path.split("/");
+  const github = yield* GitHub;
+
+  const { repository } = yield* github.graphql(
+    `query($owner: String!, $name: String!, $base: String!, $head: String!) {
+      repository(owner: $owner, name: $name) {
+        ref(qualifiedName: $base) {
+          compare(headRef: $head) { headTarget { repository { nameWithOwner } } }
+        }
+      }
+    }`,
+    { owner, name, base: `refs/heads/${base}`, head },
+    HeadRepository,
+    target.hostname === undefined ? {} : { hostname: target.hostname },
+  );
+
+  if (repository.ref === null)
+    return yield* new Tool.Error({
+      message: `The base branch ${base} isn't on ${repo}`,
+    });
+
+  return onHost(
+    repo,
+    repository.ref.compare.headTarget.repository.nameWithOwner,
+  );
+});
+
+/** A pull request's title, text and base, which an edit is shown against. */
+const pullState = (repo: string, number: number) =>
+  Api.json(
+    repoRequest(repo, `/pulls/${number}`, { method: "GET" }),
+    Schema.Struct({
+      title: Schema.String,
+      body: Schema.NullOr(Schema.String),
+      base: Schema.Struct({ ref: Schema.String }),
+    }),
+  ).pipe(
+    Effect.map(({ title, body, base }) => ({
+      title,
+      body: body ?? "",
+      base: base.ref,
+    })),
+  );
+
 /** Where attachments for a post in `repo` go: the repository itself when you can push to it, otherwise your fork. */
 const uploadTarget = Effect.fn("gh.uploadTarget")(function* (repo: string) {
   const target = yield* Api.json(
@@ -1153,12 +1297,62 @@ const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
+ * Put one attachment into the texts: `link` stands in for each reference to its
+ * path, and a file no text references is added to the end of the first text. The
+ * upload and what the permission shows both use this, so they can't differ.
+ */
+const placeAttachment = (
+  texts: readonly string[],
+  file: { readonly path: string; readonly alt: string },
+  link: (reference: string) => string,
+) => {
+  const pattern = new RegExp(
+    `(?:\\./)?${escapeRegExp(file.path.replace(/^\.\//, ""))}`,
+    "g",
+  );
+
+  if (texts.some((text) => new RegExp(pattern.source).test(text)))
+    return texts.map((text) => text.replace(pattern, link));
+
+  const [first = "", ...others] = texts;
+
+  return [
+    `${first}\n\n${Attachment.markdownLink(file.path, file.alt, link(file.path))}`.trimStart(),
+    ...others,
+  ];
+};
+
+/** `text` as it will be sent, with each attachment's local path where its URL will go. */
+const shownText = (
+  text: string,
+  attachments: ReadonlyArray<{ readonly path: string; readonly alt: string }>,
+) => {
+  // Stand-ins for the URLs, so a later path isn't found in an earlier file's link
+  const references: string[] = [];
+
+  const [placed = text] = attachments.reduce<readonly string[]>(
+    (texts, file) =>
+      placeAttachment(
+        texts,
+        file,
+        (reference) => `\uFFFF${references.push(reference) - 1}\uFFFF`,
+      ),
+    [text],
+  );
+
+  return placed.replace(
+    /\uFFFF(\d+)\uFFFF/g,
+    (token, index: string) => references[Number(index)] ?? token,
+  );
+};
+
+/**
  * Upload attachments and swap each local path in the texts for its URL. Files no text references
  * are added to the end of the first text.
  */
 const attach = Effect.fn("gh.attach")(function* (
   texts: readonly string[],
-  attachments: AttachmentList,
+  attachments: ReadonlyArray<Upload> | undefined,
   call: GhCall,
   upload: string | undefined,
 ) {
@@ -1168,30 +1362,16 @@ const attach = Effect.fn("gh.attach")(function* (
     upload ??
     (yield* uploadTarget(call.repo || (yield* currentRepository(call.cwd))));
 
-  const result = [...texts];
+  let result = texts;
 
   for (const file of attachments) {
     const url = yield* Attachment.upload({
       repository: target,
       path: resolve(call.cwd, file.path),
+      ...(file.bytes !== undefined && { bytes: file.bytes }),
     });
 
-    const pattern = new RegExp(
-      `(?:\\./)?${escapeRegExp(file.path.replace(/^\.\//, ""))}`,
-      "g",
-    );
-
-    const referenced = result.some((text) =>
-      new RegExp(pattern.source).test(text),
-    );
-
-    if (referenced) {
-      for (const [index, text] of result.entries())
-        result[index] = text.replace(pattern, url);
-    } else {
-      result[0] =
-        `${result[0] ?? ""}\n\n${Attachment.markdownLink(file.path, file.alt, url)}`.trimStart();
-    }
+    result = placeAttachment(result, file, () => url);
   }
 
   return result;
@@ -1199,7 +1379,7 @@ const attach = Effect.fn("gh.attach")(function* (
 
 const attachOne = (
   text: string,
-  attachments: AttachmentList,
+  attachments: ReadonlyArray<Upload> | undefined,
   call: GhCall,
   upload: string | undefined,
 ) =>
@@ -2674,18 +2854,78 @@ export const tools: readonly ClientTool[] = [
       attachments: Attachments,
       uploadRepository,
     }),
-    run: (input, call) =>
+    pin: (input, call) =>
       Effect.gen(function* () {
         const head = input.head ?? (yield* currentBranch(call.cwd));
+
+        if (head === "")
+          return yield* new Tool.Error({
+            message:
+              "Pass head: the session directory has no branch checked out",
+          });
 
         const base =
           input.base ??
           (yield* Repository.view(call.repo)).defaultBranchRef?.name ??
           "main";
 
+        const colon = head.indexOf(":");
+        const branch = head.slice(colon + 1);
+
+        const headRepo =
+          colon === -1 ||
+          head.slice(0, colon).toLowerCase() ===
+            restTarget(call.repo).path.split("/")[0]?.toLowerCase()
+            ? call.repo
+            : yield* headRepository(call.repo, base, head);
+
+        const headSha = yield* branchHead(headRepo, branch);
+
+        if (headSha === undefined)
+          return yield* new Tool.Error({
+            message: `The branch ${branch} isn't on ${headRepo}. Push it, then open the pull request`,
+          });
+
+        return {
+          head,
+          base,
+          headRepo,
+          branch,
+          headSha,
+          attachments: yield* readAttachments(input.attachments, call.cwd),
+        };
+      }),
+    shown: (input, call, pinned) =>
+      pinned && {
+        v: 1,
+        tool: "pr_create",
+        repo: call.repo,
+        headRepo: pinned.headRepo,
+        branch: pinned.branch,
+        headSha: pinned.headSha,
+        base: pinned.base,
+        title: input.title,
+        body: shownText(input.body, pinned.attachments),
+        draft: input.draft ?? false,
+        ...(input.labels !== undefined && { labels: input.labels }),
+        ...(input.assignees !== undefined && { assignees: input.assignees }),
+        ...shownAttachments(pinned.attachments, input.uploadRepository),
+      },
+    run: (input, call, pinned) =>
+      Effect.gen(function* () {
+        const { head, base, headRepo, branch, headSha, attachments } =
+          yield* fixed(pinned);
+
+        const now = yield* branchHead(headRepo, branch);
+
+        if (now !== headSha)
+          return yield* new Tool.Error({
+            message: `${branch} on ${headRepo} moved while the permission was being asked: it was at ${headSha} and ${now === undefined ? "is now gone" : `is now at ${now}`}. Nothing was opened, so call pr_create again`,
+          });
+
         const text = yield* attachOne(
           input.body,
-          input.attachments,
+          attachments,
           call,
           input.uploadRepository,
         );
@@ -2724,6 +2964,10 @@ export const tools: readonly ClientTool[] = [
         return {
           number: Number(created.url.split("/").at(-1)),
           url: created.url,
+          ...(created.head !== undefined &&
+            created.head.sha !== headSha && {
+              warning: `The branch moved as the pull request was opened: it's at ${created.head.sha}, not the ${headSha} that was approved`,
+            }),
         };
       }),
   }),
@@ -2751,35 +2995,78 @@ export const tools: readonly ClientTool[] = [
       attachments: Attachments,
       uploadRepository,
     }),
-    run: (
-      { number: pr, attachments, uploadRepository: upload, ...input },
-      call,
-    ) =>
+    pin: (input, call) =>
       Effect.gen(function* () {
+        const number = pullNumber(yield* pullSelector(input.number, call));
+        const before = yield* pullState(call.repo, number);
+
+        // Attachments only go up with a body
+        const attachments =
+          input.body === undefined
+            ? []
+            : yield* readAttachments(input.attachments, call.cwd);
+
+        const changes =
+          (input.title !== undefined && input.title !== before.title) ||
+          (input.body !== undefined &&
+            (input.body !== before.body || attachments.length > 0)) ||
+          (input.base !== undefined && input.base !== before.base) ||
+          [
+            input.addLabels,
+            input.removeLabels,
+            input.addAssignees,
+            input.removeAssignees,
+            input.addReviewers,
+            input.removeReviewers,
+          ].some((names) => names !== undefined && names.length > 0);
+
+        if (!changes)
+          return yield* new Tool.Error({ message: "Nothing to change" });
+
+        return { number, before, attachments };
+      }),
+    shown: (input, call, pinned) =>
+      pinned && {
+        ...Struct.omit(input, ["number", "attachments", "uploadRepository"]),
+        ...(input.body !== undefined && {
+          body: shownText(input.body, pinned.attachments),
+        }),
+        ...shownAttachments(pinned.attachments, input.uploadRepository),
+        v: 1,
+        tool: "pr_edit",
+        repo: call.repo,
+        number: pinned.number,
+        before: pinned.before,
+      },
+    run: (input, call, pinned) =>
+      Effect.gen(function* () {
+        const { number, before, attachments } = yield* fixed(pinned);
+        const now = yield* pullState(call.repo, number);
+
+        const moved = [
+          now.title !== before.title &&
+            `its title was "${before.title}" and is now "${now.title}"`,
+          now.body !== before.body && "its text is no longer what was shown",
+          now.base !== before.base &&
+            `its base was ${before.base} and is now ${now.base}`,
+        ].filter(Predicate.isString);
+
+        if (moved.length > 0)
+          return yield* new Tool.Error({
+            message: `Pull request ${number} changed while the permission was being asked: ${moved.join(", ")}. Nothing was changed, so call pr_edit again`,
+          });
+
         const text =
           input.body === undefined
             ? undefined
-            : yield* attachOne(input.body, attachments, call, upload);
+            : yield* attachOne(
+                input.body,
+                attachments,
+                call,
+                input.uploadRepository,
+              );
 
-        const changed = [
-          input.title,
-          text,
-          input.base,
-          input.addLabels,
-          input.removeLabels,
-          input.addAssignees,
-          input.removeAssignees,
-          input.addReviewers,
-          input.removeReviewers,
-        ].some((value) => value !== undefined);
-
-        if (!changed)
-          return yield* new Tool.Error({ message: "Nothing to change" });
-
-        const selected = yield* pullSelector(pr, call);
-        const number = pullNumber(selected);
-
-        yield* PullRequest.edit(selected, {
+        yield* PullRequest.edit(number, {
           repository: call.repo,
           ...(input.title !== undefined && { title: input.title }),
           ...(text !== undefined && { body: text }),

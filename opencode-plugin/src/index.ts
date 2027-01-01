@@ -70,6 +70,7 @@ export default Plugin.define({
         target: string,
         others: readonly string[],
         command: string,
+        shown: PreparedCall["shown"],
       ) => {
         if (access !== "write") return Effect.void;
 
@@ -82,7 +83,7 @@ export default Plugin.define({
           action: `${namespace}.${actor === "bot" ? "bot" : "write"} ${targets.join(", ")}`,
           resources,
           save: resources,
-          metadata: { command },
+          metadata: { command, ...(shown !== undefined && { call: shown }) },
           source: { type: "tool", messageID: call.messageID, id: call.id },
         });
       };
@@ -108,6 +109,7 @@ export default Plugin.define({
               target,
               (prepared.also ?? []).map((other) => `${tool.name} ${other}`),
               prepared.summary,
+              prepared.shown,
             );
 
             return { output: yield* prepared.run };

@@ -28,6 +28,10 @@ A call that writes asks for `gh.write` with a resource naming the tool and what 
 - `issue_close`, `issue_reopen`, `pr_close` and `pr_reopen` put `comment` before the repository when they post one, such as `gh_issue_close comment owner/repo`.
 - Some tools add more after the repository, such as the merge method for `pr_merge`. `stack_*` tools name the checkout's directory rather than a repository, and `graphql` names the mutation's fields.
 
+### What `pr_create` and `pr_edit` show
+
+Both send the whole call with the permission, as `metadata.call` beside the short preview in `metadata.command`, and fix it before asking. `pr_create` fixes the head branch and its commit, the base and the attachments' bytes, and opens nothing if the branch moved in the meantime. `pr_edit` fixes the number, the title, text and base it's editing and the attachments, and changes nothing if any of those three are different by the time it's allowed. An edit that changes nothing is refused before asking.
+
 ### Posting as a bot
 
 `pr_comment`, `pr_review`, `review_thread_reply`, `issue_comment`, `discussion_comment` and `comment_edit` take `as: "bot"` to post as a bot account instead of you. Agents should pass it only when you ask for a post to come from the bot, and post as you otherwise. Set the bot up in the plugin's options in your OpenCode config:

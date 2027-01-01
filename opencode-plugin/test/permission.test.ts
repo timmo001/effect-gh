@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { NodeServices } from "@effect/platform-node";
 import { Effect, FileSystem, Result, Schema } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { tools } from "../src/gh";
 
 const realFetch = globalThis.fetch;
@@ -22,7 +23,11 @@ case "$*" in
 esac
 `;
 
-const files = <A, E>(use: (fs: FileSystem.FileSystem) => Effect.Effect<A, E>) =>
+const files = <A, E>(
+  use: (
+    fs: FileSystem.FileSystem,
+  ) => Effect.Effect<A, E, NodeServices.NodeServices>,
+) =>
   Effect.runPromise(
     Effect.flatMap(Effect.service(FileSystem.FileSystem), use).pipe(
       Effect.provide(NodeServices.layer),
@@ -45,6 +50,7 @@ process.env.PATH = `${bin}:${path}`;
 // Effect keeps the first fetch it reads, so one stand-in serves every test here and passes through after them
 let answers: Record<string, Schema.Json> | undefined = {};
 let requests: string[] = [];
+let sent: Record<string, string> = {};
 
 globalThis.fetch = Object.assign(
   async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -53,6 +59,7 @@ globalThis.fetch = Object.assign(
     const { pathname } = new URL(url instanceof Request ? url.url : url);
     const request = `${init?.method ?? "GET"} ${pathname}`;
     requests.push(request);
+    sent[request] = await new Response(init?.body).text();
 
     return Response.json(answers[request] ?? {}, {
       status: request in answers ? 200 : 404,
@@ -72,27 +79,30 @@ afterAll(async () => {
 const rest = (responses: Record<string, Schema.Json>) => {
   answers = responses;
   requests = [];
+  sent = {};
 
   return requests;
 };
 
 type Input = Parameters<(typeof tools)[number]["prepare"]>[0];
 
-// Only prepares calls, so nothing is written
-const prepare = (name: string, input: Input) => {
+// Only prepares calls: nothing is written unless a test runs one, into the stand-in
+const prepare = (name: string, input: Input, directory = process.cwd()) => {
   const tool = tools.find((entry) => entry.name === name);
 
   if (tool === undefined) throw new Error(`No tool named ${name}`);
 
   return Effect.runPromise(
-    Effect.result(
-      tool.prepare(input, process.cwd(), Result.succeed(undefined)),
-    ),
+    Effect.result(tool.prepare(input, directory, Result.succeed(undefined))),
   );
 };
 
-const prepared = async (name: string, input: Input) => {
-  const result = await prepare(name, input);
+const prepared = async (
+  name: string,
+  input: Input,
+  directory = process.cwd(),
+) => {
+  const result = await prepare(name, input, directory);
 
   if (Result.isFailure(result)) throw result.failure;
 
@@ -107,7 +117,21 @@ const elsewhere = "https://github.com/other/project/pull/1";
 describe("target repository", () => {
   for (const name of ["pr_edit", "pr_ready", "pr_close", "pr_reopen"]) {
     test(`${name} names the URL's repository`, async () => {
-      expect(await resource(name, { number: elsewhere })).toBe("other/project");
+      // An edit reads the pull request before asking, and must change something
+      rest({
+        "GET /repos/other/project/pulls/1": {
+          title: "Old",
+          body: null,
+          base: { ref: "main" },
+        },
+      });
+
+      expect(
+        await resource(name, {
+          number: elsewhere,
+          ...(name === "pr_edit" && { title: "New" }),
+        }),
+      ).toBe("other/project");
     });
 
     test(`${name} refuses a repo the URL disagrees with`, async () => {
@@ -355,5 +379,236 @@ describe("repositories a write reaches", () => {
     expect(requests).toContain(
       "DELETE /repos/other/project/issues/7/sub_issue",
     );
+  });
+});
+
+describe("pull requests fixed before asking", () => {
+  const long = "word ".repeat(2000);
+  const assets = "POST /user-attachments/assets";
+
+  const decodeBody = Schema.decodeUnknownSync(
+    Schema.fromJsonString(Schema.Struct({ body: Schema.String })),
+  );
+
+  const repository = {
+    id: 42,
+    name: "repo",
+    full_name: "owner/repo",
+    html_url: "https://github.com/owner/repo",
+    default_branch: "main",
+    private: false,
+    permissions: { push: true },
+  };
+
+  /** A checkout on feature/x with a body file and an attachment. */
+  const checkout = () =>
+    files((fs) =>
+      Effect.gen(function* () {
+        const directory = yield* fs.makeTempDirectory({
+          directory: bin,
+          prefix: "checkout-",
+        });
+
+        const spawner = yield* Effect.service(
+          ChildProcessSpawner.ChildProcessSpawner,
+        );
+
+        yield* spawner.exitCode(
+          ChildProcess.make("git", [
+            "init",
+            "--initial-branch=feature/x",
+            directory,
+          ]),
+        );
+        yield* fs.writeFileString(`${directory}/body.md`, long);
+        yield* fs.writeFileString(`${directory}/shot.png`, "first bytes");
+
+        return directory;
+      }),
+    );
+
+  const overwrite = (directory: string) =>
+    files((fs) =>
+      Effect.all([
+        fs.writeFileString(`${directory}/body.md`, "later"),
+        fs.writeFileString(`${directory}/shot.png`, "later bytes"),
+      ]),
+    );
+
+  const shot = {
+    path: "shot.png",
+    alt: "Shot",
+    sha256: new Bun.CryptoHasher("sha256").update("first bytes").digest("hex"),
+    size: 11,
+  };
+
+  test("pr_create shows the whole call and sends what it showed", async () => {
+    const directory = await checkout();
+
+    const requests = rest({
+      "GET /repos/owner/repo": repository,
+      "GET /repos/owner/repo/git/ref/heads/feature/x": {
+        object: { sha: "aaa" },
+      },
+      [assets]: { url: "https://github.com/user-attachments/assets/abc" },
+      "POST /repos/owner/repo/pulls": {
+        number: 43,
+        html_url: "https://github.com/owner/repo/pull/43",
+        head: { sha: "bbb" },
+      },
+    });
+
+    const call = await prepared(
+      "pr_create",
+      {
+        repo: "owner/repo",
+        title: "Title",
+        bodyFile: "body.md",
+        attachments: [{ path: "shot.png", alt: "Shot" }],
+      },
+      directory,
+    );
+
+    expect(call.shown).toEqual({
+      v: 1,
+      tool: "pr_create",
+      repo: "owner/repo",
+      headRepo: "owner/repo",
+      branch: "feature/x",
+      headSha: "aaa",
+      base: "main",
+      title: "Title",
+      body: `${long}\n\n![Shot](shot.png)`,
+      draft: false,
+      attachments: [shot],
+      uploadRepository: "owner/repo",
+    });
+    expect(call.summary.length).toBeLessThan(4100);
+
+    await overwrite(directory);
+
+    expect(await Effect.runPromise(call.run)).toEqual({
+      number: 43,
+      url: "https://github.com/owner/repo/pull/43",
+      warning:
+        "The branch moved as the pull request was opened: it's at bbb, not the aaa that was approved",
+    });
+    expect(sent[assets]).toBe("first bytes");
+    // What's sent is what was shown, with the file's URL where its path was
+    expect(decodeBody(sent["POST /repos/owner/repo/pulls"]).body).toBe(
+      (call.shown?.body ?? "").replace(
+        "shot.png",
+        "https://github.com/user-attachments/assets/abc",
+      ),
+    );
+    expect(requests).toContain("POST /repos/owner/repo/pulls");
+  });
+
+  test("pr_create refuses a branch that moved while it asked", async () => {
+    const fork = "GET /repos/me/renamed/git/ref/heads/feature";
+
+    rest({
+      "POST /graphql": {
+        data: {
+          repository: {
+            ref: {
+              compare: {
+                headTarget: { repository: { nameWithOwner: "me/renamed" } },
+              },
+            },
+          },
+        },
+      },
+      [fork]: { object: { sha: "aaa" } },
+    });
+
+    const call = await prepared("pr_create", {
+      repo: "owner/repo",
+      head: "me:feature",
+      base: "main",
+      title: "Title",
+      body: "Body",
+    });
+
+    expect(call.shown).toMatchObject({
+      headRepo: "me/renamed",
+      branch: "feature",
+      headSha: "aaa",
+    });
+
+    const requests = rest({ [fork]: { object: { sha: "bbb" } } });
+
+    await expect(Effect.runPromise(call.run)).rejects.toThrow(
+      "it was at aaa and is now at bbb",
+    );
+    expect(requests).toEqual([fork]);
+  });
+
+  test("pr_edit shows the branch's pull request as it is, and refuses an edit of nothing", async () => {
+    const pull = { title: "Old", body: "Old body", base: { ref: "main" } };
+
+    rest({
+      "POST /graphql": {
+        data: {
+          search: {
+            nodes: [{ number: 5 }],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      },
+      "GET /repos/owner/repo/pulls/5": pull,
+    });
+
+    const call = await prepared("pr_edit", {
+      repo: "owner/repo",
+      number: "feature",
+      body: long,
+      addLabels: ["bug"],
+    });
+
+    expect(call.shown).toEqual({
+      v: 1,
+      tool: "pr_edit",
+      repo: "owner/repo",
+      number: 5,
+      before: { title: "Old", body: "Old body", base: "main" },
+      body: long,
+      addLabels: ["bug"],
+    });
+
+    const unchanged: ReadonlyArray<Input> = [
+      {},
+      { title: "Old", body: "Old body", base: "main" },
+    ];
+
+    for (const input of unchanged)
+      await expect(
+        prepared("pr_edit", { repo: "owner/repo", number: 5, ...input }),
+      ).rejects.toThrow("Nothing to change");
+  });
+
+  test("pr_edit refuses a pull request that changed while it asked", async () => {
+    const pull = { title: "Old", body: null, base: { ref: "main" } };
+
+    rest({ "GET /repos/owner/repo/pulls/5": pull });
+
+    const call = await prepared("pr_edit", {
+      repo: "owner/repo",
+      number: 5,
+      title: "New",
+    });
+
+    const requests = rest({
+      "GET /repos/owner/repo/pulls/5": {
+        ...pull,
+        title: "Theirs",
+        base: { ref: "next" },
+      },
+    });
+
+    await expect(Effect.runPromise(call.run)).rejects.toThrow(
+      'its title was "Old" and is now "Theirs", its base was main and is now next',
+    );
+    expect(requests).toEqual(["GET /repos/owner/repo/pulls/5"]);
   });
 });

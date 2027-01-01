@@ -117,10 +117,71 @@ export const strictToolInput = (
   return schema;
 };
 
+/** A file a call uploads, read before the permission check. */
+export interface ShownAttachment {
+  /** As the call gave it, which is how the text references it. */
+  readonly path: string;
+  readonly alt?: string;
+  readonly sha256: string;
+  readonly size: number;
+}
+
+/**
+ * Everything a pull request call will send, whole and fixed before the
+ * permission check, so the permission can be shown with it. Readers decode it
+ * from the permission's `metadata.call`, so a change that isn't a new optional
+ * field needs a new `v`.
+ */
+export type ShownCall =
+  | {
+      readonly v: 1;
+      readonly tool: "pr_create";
+      readonly repo: string;
+      readonly headRepo: string;
+      readonly branch: string;
+      /** The branch's head on GitHub. */
+      readonly headSha: string;
+      readonly base: string;
+      readonly title: string;
+      /** As it will be sent, with attachments' local paths still in place. */
+      readonly body: string;
+      readonly draft: boolean;
+      readonly labels?: ReadonlyArray<string>;
+      readonly assignees?: ReadonlyArray<string>;
+      readonly attachments?: ReadonlyArray<ShownAttachment>;
+      readonly uploadRepository?: string;
+    }
+  | {
+      readonly v: 1;
+      readonly tool: "pr_edit";
+      readonly repo: string;
+      readonly number: number;
+      /** The pull request as it is on GitHub before the edit. */
+      readonly before: {
+        readonly title: string;
+        readonly body: string;
+        readonly base: string;
+      };
+      // Only what the call changes from here
+      readonly title?: string;
+      readonly body?: string;
+      readonly base?: string;
+      readonly addLabels?: ReadonlyArray<string>;
+      readonly removeLabels?: ReadonlyArray<string>;
+      readonly addAssignees?: ReadonlyArray<string>;
+      readonly removeAssignees?: ReadonlyArray<string>;
+      readonly addReviewers?: ReadonlyArray<string>;
+      readonly removeReviewers?: ReadonlyArray<string>;
+      readonly attachments?: ReadonlyArray<ShownAttachment>;
+      readonly uploadRepository?: string;
+    };
+
 /** What a tool call does, prepared before the permission check. */
 export interface PreparedCall {
   /** The call as the permission prompt shows it. */
   readonly summary: string;
+  /** The call in full, for a permission prompt that can show more than the summary. */
+  readonly shown?: ShownCall | undefined;
   /** A pattern appended to the tool id as the permission resource, so "always allow" covers calls of the same shape. */
   readonly resource?: string | undefined;
   /** Further repositories the call writes to, each asked for as this tool's resource for it. */
