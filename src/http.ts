@@ -91,6 +91,8 @@ export interface UploadInput {
   readonly repositoryId: number;
   /** Local file to upload. */
   readonly path: string;
+  /** The file's bytes, when already read: `path` then only gives its name. */
+  readonly bytes?: Uint8Array;
   readonly contentType: string;
 }
 
@@ -557,13 +559,15 @@ export const layerHttpClient = (
 
       const upload: Interface["upload"] = (input) =>
         Effect.gen(function* () {
-          const bytes = yield* fileSystem
-            .readFile(input.path)
-            .pipe(
-              Effect.mapError(
-                (cause) => new GitHubFileError({ path: input.path, cause }),
-              ),
-            );
+          const bytes =
+            input.bytes ??
+            (yield* fileSystem
+              .readFile(input.path)
+              .pipe(
+                Effect.mapError(
+                  (cause) => new GitHubFileError({ path: input.path, cause }),
+                ),
+              ));
 
           const name = input.path.split(/[\\/]/).at(-1) ?? input.path;
 

@@ -38,6 +38,25 @@ test("upload looks up the repository ID and posts the file bytes", async () => {
   expect(new TextDecoder().decode(fake.requests[1]?.bytes)).toBe("png bytes");
 });
 
+test("upload posts the bytes it was given, not what the file holds now", async () => {
+  const path = `${directory}/read-first.png`;
+
+  await Bun.write(path, "first bytes");
+
+  const bytes = await Bun.file(path).bytes();
+
+  await Bun.write(path, "later bytes");
+
+  const fake = scriptedHttp([
+    { body: { id: 42, private: false } },
+    { body: { url: assetUrl } },
+  ]);
+
+  await fake.run(Attachment.upload({ repository: "owner/repo", path, bytes }));
+
+  expect(new TextDecoder().decode(fake.requests[1]?.bytes)).toBe("first bytes");
+});
+
 test("upload refuses private repositories before posting", async () => {
   const fake = scriptedHttp([{ body: { id: 42, private: true } }]);
 

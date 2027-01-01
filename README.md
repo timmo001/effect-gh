@@ -460,9 +460,14 @@ fragments expanded. Use it to tell reads from writes. Invalid syntax fails with
 
 ## Attachments
 
-`Attachment.upload({ repository, path, contentType? })` uploads a file the way
-the web editor does and returns its URL for Markdown. `GitHub.upload` is the
+`Attachment.upload({ repository, path, contentType?, bytes? })` uploads a file
+the way the web editor does and returns its URL for Markdown. Pass `bytes` to
+upload what you've already read, so a file that changes afterwards isn't what
+goes up; `path` then only gives the name and content type. `GitHub.upload` is the
 lower-level call it uses, taking the repository ID.
+
+`PullRequest.create` returns the pull request's `url`, and `head.sha`, the
+commit GitHub opened it at.
 
 Text writes that take `attachments` (`Issue.create`, `edit` and `comment`,
 `PullRequest.create`, `edit` and `comment`, `Discussion.create` and `edit`,

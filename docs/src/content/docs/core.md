@@ -68,7 +68,7 @@ Interruptions stay Effect interruptions rather than becoming SDK errors.
 
 ## Attachments
 
-`Attachment.upload({ repository, path, contentType? })` uploads a file the way the web editor does and returns its URL for Markdown. Text writes that take `attachments` do the same for each `<file>` or `<file>#<alt text>`, swap the local path in the text for the URL and append files the text doesn't reference.
+`Attachment.upload({ repository, path, contentType?, bytes? })` uploads a file the way the web editor does and returns its URL for Markdown. Pass `bytes` to upload what you've already read, so a file that changes afterwards isn't what goes up; `path` then only gives the name and content type. Text writes that take `attachments` do the same for each `<file>` or `<file>#<alt text>`, swap the local path in the text for the URL and append files the text doesn't reference.
 
 Private repositories fail with `AttachmentPrivateRepositoryError`. A 404 from the upload means the token can't write to the repository. Uploads never retry.
 

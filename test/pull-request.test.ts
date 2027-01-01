@@ -190,7 +190,13 @@ test("checks sends a GraphQL document with balanced braces", async () => {
 
 test("create opens a draft pull request and assigns it", async () => {
   const fake = scriptedHttp([
-    { body: { number: 43, html_url: "https://github.com/owner/repo/pull/43" } },
+    {
+      body: {
+        number: 43,
+        html_url: "https://github.com/owner/repo/pull/43",
+        head: { sha: "abc123", ref: "feature" },
+      },
+    },
     { body: {} },
   ]);
 
@@ -206,7 +212,10 @@ test("create opens a draft pull request and assigns it", async () => {
         assignees: ["octocat"],
       }),
     ),
-  ).toEqual({ url: "https://github.com/owner/repo/pull/43" });
+  ).toEqual({
+    url: "https://github.com/owner/repo/pull/43",
+    head: { sha: "abc123" },
+  });
   expect(detailed(fake.requests)).toEqual([
     {
       method: "POST",

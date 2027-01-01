@@ -491,7 +491,7 @@ export interface CreateInput {
   readonly attachments?: ReadonlyArray<string>;
 }
 
-/** Open a pull request and return its URL. */
+/** Open a pull request and return its URL, with the head commit GitHub opened it at. */
 export const create = Effect.fn("PullRequest.create")(function* (
   input: CreateInput,
 ) {
@@ -510,7 +510,11 @@ export const create = Effect.fn("PullRequest.create")(function* (
         draft: input.draft ?? false,
       },
     }),
-    Schema.Struct({ number: Schema.Int, html_url: Schema.String }),
+    Schema.Struct({
+      number: Schema.Int,
+      html_url: Schema.String,
+      head: Schema.optionalKey(Schema.Struct({ sha: Schema.String })),
+    }),
   );
 
   if (input.assignees !== undefined && input.assignees.length > 0)
@@ -521,7 +525,10 @@ export const create = Effect.fn("PullRequest.create")(function* (
       }),
     );
 
-  return { url: pull.html_url };
+  return {
+    url: pull.html_url,
+    ...(pull.head !== undefined && { head: pull.head }),
+  };
 });
 
 /** Input for {@link edit}. */

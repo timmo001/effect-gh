@@ -41,6 +41,8 @@ const uploadOptions = Schema.Struct({
   path: Schema.NonEmptyString.check(Schema.isPattern(/^(?!-$)/)),
   /** MIME type; inferred from the extension, falling back to application/octet-stream. */
   contentType: Schema.optionalKey(Schema.NonEmptyString),
+  /** The file's bytes, when already read: `path` then only gives its name and type. */
+  bytes: Schema.optionalKey(Schema.Uint8Array),
 });
 
 export interface UploadOptions extends Schema.Schema.Type<
@@ -88,6 +90,7 @@ export const upload = Effect.fn("Attachment.upload")(function* (
   return yield* github.upload({
     repositoryId: repo.id,
     path: query.path,
+    ...(query.bytes !== undefined && { bytes: query.bytes }),
     contentType: query.contentType ?? contentType(name),
   });
 });
