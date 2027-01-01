@@ -11,7 +11,7 @@
     "@effect/platform-node": "4.1.0",
     "@opencode/plugin": "2.7.0",
     "@opencode/schema": "2.7.0",
-    "@timmo001/effect-gh": "1.0.2",
+    "@timmo001/effect-gh": "1.1.0",
     "effect": "4.1.0"
   },
   "devDependencies": {
