@@ -19,6 +19,7 @@ import {
 } from "./errors.js";
 import { retryTransient } from "./transient.js";
 
+/** Options for running `gh`, set on the layer or per command. */
 export interface GhOptions {
   readonly executable?: string;
   readonly cwd?: string;
@@ -31,21 +32,26 @@ export interface GhOptions {
   readonly maxOutputBytes?: number;
 }
 
+/** The captured output and exit code of a `gh` command. */
 export const GhOutput = Schema.Struct({
   stdout: Schema.String,
   stderr: Schema.String,
   exitCode: Schema.Int,
 });
 
+/** The captured output and exit code of a `gh` command. */
 export interface GhOutput extends Schema.Schema.Type<typeof GhOutput> {}
 
+/** A piece of streamed output, tagged by the stream it came from. */
 export const GhChunk = Schema.TaggedUnion({
   Stdout: { text: Schema.String },
   Stderr: { text: Schema.String },
 });
 
+/** A piece of streamed output, tagged by the stream it came from. */
 export type GhChunk = typeof GhChunk.Type;
 
+/** The operations of the {@link Gh} service. */
 export interface Interface {
   readonly execute: (
     args: ReadonlyArray<string>,
@@ -70,6 +76,7 @@ export interface Interface {
   ) => Effect.Effect<void, GhError>;
 }
 
+/** The service that runs `gh`, provided by {@link layer}. */
 export class Gh extends Context.Service<Gh, Interface>()(
   "@timmo001/effect-gh/Gh",
 ) {
@@ -79,6 +86,7 @@ export class Gh extends Context.Service<Gh, Interface>()(
 
 const outputLimit = 65_536;
 
+/** Provides {@link Gh} by spawning `gh`, with defaults for every command. */
 export const layer = (
   defaults: GhOptions = {},
 ): Layer.Layer<Gh, never, ChildProcessSpawner.ChildProcessSpawner> =>

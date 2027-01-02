@@ -51,11 +51,13 @@ export class GitHubNetworkError extends Schema.TaggedError<GitHubNetworkError>()
   { cause: Schema.Defect() },
 ) {}
 
+/** A request took longer than the layer's timeout. */
 export class GitHubTimeoutError extends Schema.TaggedError<GitHubTimeoutError>()(
   "GitHubTimeoutError",
   { timeoutMs: Schema.Finite },
 ) {}
 
+/** A response could not be decoded, for example when it did not match the schema. */
 export class GitHubDecodeError extends Schema.TaggedError<GitHubDecodeError>()(
   "GitHubDecodeError",
   { cause: Schema.Defect() },
@@ -73,6 +75,7 @@ export class GitHubFileError extends Schema.TaggedError<GitHubFileError>()(
   { path: Schema.String, cause: Schema.Defect() },
 ) {}
 
+/** Every error the {@link GitHub} service can fail with. */
 export type GitHubError =
   | GitHubHttpError
   | GitHubGraphQLError

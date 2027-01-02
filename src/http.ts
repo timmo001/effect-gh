@@ -26,6 +26,7 @@ import {
 } from "./errors.js";
 import { retryTransient } from "./transient.js";
 
+/** The HTTP methods a REST request can use. */
 export const Method = Schema.Literals([
   "GET",
   "HEAD",
@@ -37,8 +38,10 @@ export const Method = Schema.Literals([
   "TRACE",
 ]);
 
+/** An HTTP method a REST request can use. */
 export type Method = typeof Method.Type;
 
+/** A single query string value. */
 export type QueryValue = string | number | boolean;
 
 /** A REST request. `endpoint` is a path under the API root, such as `repos/owner/name/issues`. */
@@ -81,11 +84,13 @@ export interface RateLimitSnapshot extends Schema.Schema.Type<
   typeof RateLimitSnapshot
 > {}
 
+/** Options for a GraphQL query or mutation. */
 export interface GraphQLOptions {
   /** The host the query is for, which must be the layer's own. */
   readonly hostname?: string;
 }
 
+/** A file to upload as a user attachment. */
 export interface UploadInput {
   /** The numeric id of the repository the post lives in. */
   readonly repositoryId: number;
@@ -96,6 +101,7 @@ export interface UploadInput {
   readonly contentType: string;
 }
 
+/** The operations of the {@link GitHub} service. */
 export interface Interface {
   /** Sends a request and returns the response undecoded. Never retries. */
   readonly send: (
@@ -132,6 +138,7 @@ export interface Interface {
   ) => Effect.Effect<Option.Option<RateLimitSnapshot>>;
 }
 
+/** The GitHub API client service, provided by {@link layer} or {@link layerHttpClient}. */
 export class GitHub extends Context.Service<GitHub, Interface>()(
   "@timmo001/effect-gh/GitHub",
 ) {
@@ -139,6 +146,7 @@ export class GitHub extends Context.Service<GitHub, Interface>()(
   static readonly retryTransient = retryTransient;
 }
 
+/** Configuration for the {@link GitHub} layer. */
 export interface LayerOptions {
   /** Only sent to one host: github.com, or `baseUrl`'s. */
   readonly token: Redacted.Redacted;
