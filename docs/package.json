@@ -28,7 +28,7 @@
     "@effect/platform-bun": "4.2.3",
     "@effect/platform-node": "4.2.3",
     "@oxlint/plugins": "1.100.0",
-    "@timmo001/oxlint-rules": "0.7.1",
+    "@timmo001/oxlint-rules": "0.7.2",
     "@types/bun": "1.5.0",
     "alchemy": "2.0.0-beta.88",
     "astro": "7.5.8",

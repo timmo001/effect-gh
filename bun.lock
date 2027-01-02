@@ -11,7 +11,7 @@
         "@effect/platform-node": "4.2.3",
         "@effect/tsgo": "0.81.1",
         "@oxlint/plugins": "1.100.0",
-        "@timmo001/oxlint-rules": "0.7.1",
+        "@timmo001/oxlint-rules": "0.7.2",
         "@types/bun": "1.5.0",
         "effect": "4.2.3",
         "oxlint": "1.100.0",
@@ -110,7 +110,7 @@
 
     "@redis/time-series": ["@redis/time-series@6.4.0", "", { "peerDependencies": { "@redis/client": "^6.4.0" } }, "sha512-5QpeIlX/r0h0//JfJ8h4/Il9i0SGHhnOkdcocOhFDp0pb8VgVCEkxeCkUx8IR3g3rlq+uiPIf4NCueveHS9Vbw=="],
 
-    "@timmo001/oxlint-rules": ["@timmo001/oxlint-rules@0.7.1", "", { "peerDependencies": { "@oxlint/plugins": "^1.91.0", "oxlint": "^1.91.0" }, "bin": { "oxlint-rules": "dist/cli.js" } }, "sha512-d4ZmZ03tWs4l0AKhrDWOaKayLC56HH0EtmhFb2GGMD1kOxN7Nkzo3p1wSNJFpJ06O9rj8TF7VJThYdpmTprxLg=="],
+    "@timmo001/oxlint-rules": ["@timmo001/oxlint-rules@0.7.2", "", { "peerDependencies": { "@oxlint/plugins": "^1.91.0", "oxlint": "^1.91.0" }, "bin": { "oxlint-rules": "dist/cli.js" } }, "sha512-eAWC8xTMYTMxfyoHtuEPufepeoGmL5pQOuSGyOeYwvL56kZllWlYfSc8COmK6Zgy0YShILw5MdeIqpb+48waUQ=="],
 
     "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
 

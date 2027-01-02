@@ -69,7 +69,7 @@
     "@effect/platform-node": "4.2.3",
     "@effect/tsgo": "0.81.1",
     "@oxlint/plugins": "1.100.0",
-    "@timmo001/oxlint-rules": "0.7.1",
+    "@timmo001/oxlint-rules": "0.7.2",
     "@types/bun": "1.5.0",
     "effect": "4.2.3",
     "oxlint": "1.100.0",
