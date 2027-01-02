@@ -404,6 +404,15 @@ const WithTargets = Schema.Struct({
   attachments: Schema.optionalKey(Schema.Array(Schema.Unknown)),
 });
 
+const HttpMethod = Schema.Literals([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+]);
+
 /** Define a gh tool, resolving its repository before the permission check so the prompt can name it. */
 const ghTool = <S extends Schema.Struct<InputFields>, A, E, P = never>(tool: {
   readonly name: string;
@@ -1605,6 +1614,81 @@ const endpointPattern = (endpoint: string) =>
     return url.host === "api.github.com" ? pattern : `${url.host}/${pattern}`;
   });
 
+/** The value of a field or its alias, which exactly one of must be passed. */
+const oneOf = (
+  name: string,
+  value: string | undefined,
+  alias: string,
+  other: string | undefined,
+) => {
+  const given = value ?? other;
+
+  return given === undefined || (value !== undefined && other !== undefined)
+    ? Effect.fail(
+        new Tool.Error({ message: `Pass ${name} (or ${alias}), not both` }),
+      )
+    : Effect.succeed(given);
+};
+
+/** The method as the permission names it and the request sends it; GET when unset. */
+const httpMethod = (method = "GET") =>
+  Schema.decodeUnknownSync(HttpMethod)(method.toUpperCase());
+
+/** A repository's recent runs, naming the workflow by file, ID or, failing those, display name. */
+const listRuns = (input: Workflow.ListOptions) => {
+  const workflow = input.workflow?.replace(/^\.github\/workflows\//, "");
+
+  const options = {
+    ...input,
+    ...(workflow !== undefined && { workflow }),
+  };
+
+  return Workflow.list(options).pipe(
+    Effect.catchTag("GitHubHttpError", (error) =>
+      Effect.gen(function* () {
+        if (
+          error.status !== 404 ||
+          workflow === undefined ||
+          /^\d+$/.test(workflow)
+        )
+          return yield* error;
+
+        const workflows = yield* Workflow.listWorkflows({
+          repo: input.repo,
+          all: true,
+          // Every workflow, past the default 50, so a match can't be missed or look unique
+          limit: Number.MAX_SAFE_INTEGER,
+        });
+
+        const file = (path: string) => path.split("/").at(-1) ?? path;
+        const wanted = workflow.toLowerCase();
+
+        const matches = workflows.filter(
+          (entry) =>
+            entry.name.toLowerCase() === wanted ||
+            file(entry.path).toLowerCase() === wanted,
+        );
+
+        const [match] = matches;
+
+        if (match !== undefined && matches.length === 1)
+          return yield* Workflow.list({
+            ...options,
+            workflow: String(match.id),
+          });
+
+        const listed = workflows
+          .map((entry) => `${entry.name} (${file(entry.path)}, ${entry.id})`)
+          .join("\n");
+
+        return yield* new Tool.Error({
+          message: `${matches.length === 0 ? "No workflow matches" : "More than one workflow matches"} ${workflow} in ${input.repo}. Its workflows:\n${listed}`,
+        });
+      }),
+    ),
+  );
+};
+
 const prViewFields = [
   "number",
   "title",
@@ -2791,11 +2875,12 @@ export const tools: readonly ClientTool[] = [
       branch: Schema.optionalKey(Schema.String),
       commit: Schema.optionalKey(Schema.String),
       workflow: Schema.optionalKey(Schema.String).annotate({
-        description: "The workflow's name, file name or ID",
+        description:
+          "The workflow's file name (e.g. ci.yml), ID, or display name",
       }),
       status: Schema.optionalKey(runStatus),
     }),
-    run: (input, call) => Workflow.list({ ...input, repo: call.repo }),
+    run: (input, call) => listRuns({ ...input, repo: call.repo }),
   }),
   ghTool({
     name: "run_view",
@@ -4371,11 +4456,23 @@ export const tools: readonly ClientTool[] = [
     repo: "none",
     timeout: "5 minutes",
     input: Schema.Struct({
-      endpoint: Schema.String.annotate({
+      endpoint: Schema.optionalKey(Schema.String).annotate({
         description: "A path such as repos/{owner}/{repo}/pulls, or a full URL",
       }),
+      path: Schema.optionalKey(Schema.String).annotate({
+        description: "Alias for endpoint; pass one of the two",
+      }),
       method: Schema.optionalKey(
-        Schema.Literals(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+        Schema.Literals([
+          ...HttpMethod.literals,
+          // Uppercased before anything reads it
+          "get",
+          "head",
+          "post",
+          "put",
+          "patch",
+          "delete",
+        ]),
       ).annotate({
         description: "GET by default",
       }),
@@ -4393,10 +4490,12 @@ export const tools: readonly ClientTool[] = [
         description: "Fetch every page of a GET, returned as an array of pages",
       }),
     }),
-    classify: (input, cwd) => {
-      const method = input.method ?? "GET";
+    classify: ({ path, ...input }, cwd) => {
+      const method = httpMethod(input.method);
 
       return Effect.gen(function* () {
+        const given = yield* oneOf("endpoint", input.endpoint, "path", path);
+
         const access: ToolAccess =
           method === "GET" || method === "HEAD" ? "read" : "write";
 
@@ -4410,7 +4509,7 @@ export const tools: readonly ClientTool[] = [
             message: `Set method instead of the ${override} header`,
           });
 
-        const filled = yield* fillEndpoint(input.endpoint, cwd);
+        const filled = yield* fillEndpoint(given, cwd);
 
         const endpoint =
           access === "write" ? yield* writeEndpoint(filled, cwd) : filled;
@@ -4426,13 +4525,17 @@ export const tools: readonly ClientTool[] = [
         return {
           access,
           resource: `${method} ${pattern}`,
-          input: { ...input, endpoint },
+          input: { ...input, endpoint, method },
         };
       }).pipe(Effect.mapError(toGhError));
     },
-    run: ({ paginate, body: requestBody, ...input }) =>
+    run: ({ paginate, body: requestBody, endpoint = "", ...input }) =>
       Effect.gen(function* () {
-        const request = { ...input, method: input.method ?? "GET" };
+        const request = {
+          ...input,
+          endpoint,
+          method: httpMethod(input.method),
+        };
 
         if (paginate && requestBody === undefined && request.method === "GET")
           return yield* Api.pages(
@@ -4463,40 +4566,50 @@ export const tools: readonly ClientTool[] = [
     access: "read",
     repo: "none",
     input: Schema.Struct({
-      document: Schema.String.annotate({
+      document: Schema.optionalKey(Schema.String).annotate({
         description: "The GraphQL query or mutation",
+      }),
+      query: Schema.optionalKey(Schema.String).annotate({
+        description: "Alias for document; pass one of the two",
       }),
       variables: Schema.optionalKey(Schema.Record(Schema.String, Schema.Json)),
     }),
-    classify: (input) =>
-      Graphql.operations(input.document).pipe(
-        Effect.flatMap((operations) => {
-          if (operations.length === 0)
-            return Effect.fail(
-              new Tool.Error({ message: "The document has no operation" }),
-            );
+    classify: ({ query, ...input }) =>
+      Effect.gen(function* () {
+        const document = yield* oneOf(
+          "document",
+          input.document,
+          "query",
+          query,
+        );
 
-          if (operations.some((operation) => operation.kind === "subscription"))
-            return Effect.fail(
-              new Tool.Error({ message: "Subscriptions aren't supported" }),
-            );
+        const operations = yield* Graphql.operations(document);
 
-          const writes = operations.filter(
-            (operation) => operation.kind === "mutation",
-          );
-
-          return Effect.succeed({
-            access:
-              writes.length === 0 ? ("read" as const) : ("write" as const),
-            resource:
-              writes.length === 0
-                ? `query ${operations.flatMap((operation) => operation.fields).join(",")}`
-                : `mutation ${writes.flatMap((operation) => operation.fields).join(",")}`,
+        if (operations.length === 0)
+          return yield* new Tool.Error({
+            message: "The document has no operation",
           });
-        }),
-      ),
-    run: (input) =>
-      Graphql.query(input.document, input.variables, Schema.Unknown),
+
+        if (operations.some((operation) => operation.kind === "subscription"))
+          return yield* new Tool.Error({
+            message: "Subscriptions aren't supported",
+          });
+
+        const writes = operations.filter(
+          (operation) => operation.kind === "mutation",
+        );
+
+        return {
+          access: writes.length === 0 ? ("read" as const) : ("write" as const),
+          resource:
+            writes.length === 0
+              ? `query ${operations.flatMap((operation) => operation.fields).join(",")}`
+              : `mutation ${writes.flatMap((operation) => operation.fields).join(",")}`,
+          input: { ...input, document },
+        };
+      }),
+    run: ({ document = "", variables }) =>
+      Graphql.query(document, variables, Schema.Unknown),
   }),
   ghTool({
     name: "project_list",

@@ -612,3 +612,160 @@ describe("pull requests fixed before asking", () => {
     expect(requests).toEqual(["GET /repos/owner/repo/pulls/5"]);
   });
 });
+
+const failure = async (name: string, input: Input) => {
+  const result = await prepare(name, input);
+
+  if (Result.isSuccess(result)) throw new Error(`${name} didn't fail`);
+
+  return String(result.failure.message);
+};
+
+describe("gh.api fields", () => {
+  test("path is an alias for endpoint, and the request goes where the permission said", async () => {
+    rest({ "POST /repos/owner/repo/issues": { number: 1 } });
+
+    const call = await prepared("api", {
+      path: "repos/owner/repo/issues",
+      method: "post",
+      body: { title: "New" },
+    });
+
+    expect(call.resource).toBe("POST repos/owner/repo/issues");
+    await Effect.runPromise(call.run);
+    expect(requests).toEqual(["POST /repos/owner/repo/issues"]);
+  });
+
+  test("the method names the same resource in any accepted casing", async () => {
+    const endpoint = "repos/owner/repo/issues/1";
+
+    expect(await resource("api", { path: endpoint })).toBe(
+      "GET repos/owner/repo/issues/{number}",
+    );
+    expect(await resource("api", { endpoint, method: "get" })).toBe(
+      "GET repos/owner/repo/issues/{number}",
+    );
+    expect(await resource("api", { endpoint, method: "POST" })).toBe(
+      "POST repos/owner/repo/issues/{number}",
+    );
+    expect(await resource("api", { path: endpoint, method: "post" })).toBe(
+      "POST repos/owner/repo/issues/{number}",
+    );
+  });
+
+  test("exactly one of endpoint and path", async () => {
+    const message = "Pass endpoint (or path), not both";
+
+    expect(await failure("api", { endpoint: "user", path: "user" })).toBe(
+      message,
+    );
+    expect(await failure("api", {})).toBe(message);
+  });
+
+  test("path can't reach GraphQL", async () => {
+    expect(await failure("api", { path: "graphql", method: "post" })).toBe(
+      "Use the graphql tool for GraphQL",
+    );
+  });
+});
+
+describe("gh.graphql fields", () => {
+  test("query is an alias for document", async () => {
+    rest({ "POST /graphql": { data: { viewer: { login: "me" } } } });
+
+    const document = "query { viewer { login } }";
+    const call = await prepared("graphql", { query: document });
+
+    expect(call.resource).toBe("query viewer");
+    expect(call.resource).toBe(await resource("graphql", { document }));
+    await Effect.runPromise(call.run);
+    expect(sent["POST /graphql"]).toContain(document);
+  });
+
+  test("a mutation passed as query is classified as one", async () => {
+    const document = 'mutation { addStar(input: {starrableId: "x"}) { id } }';
+
+    expect(await resource("graphql", { query: document })).toBe(
+      "mutation addStar",
+    );
+    expect(await resource("graphql", { document })).toBe("mutation addStar");
+  });
+
+  test("exactly one of document and query", async () => {
+    const message = "Pass document (or query), not both";
+    const document = "query { viewer { login } }";
+
+    expect(await failure("graphql", { document, query: document })).toBe(
+      message,
+    );
+    expect(await failure("graphql", {})).toBe(message);
+  });
+});
+
+describe("gh.run_list workflow", () => {
+  const repo = "owner/repo";
+  const workflows = "/repos/owner/repo/actions/workflows";
+
+  const item = (id: number, name: string, file: string) => ({
+    id,
+    name,
+    path: `.github/workflows/${file}`,
+    state: "active",
+  });
+
+  const list = async (workflow: string) => {
+    const call = await prepared("run_list", { repo, workflow });
+
+    return Effect.runPromise(call.run);
+  };
+
+  test("drops a leading .github/workflows/", async () => {
+    rest({ [`GET ${workflows}/ci.yml/runs`]: { workflow_runs: [] } });
+
+    expect(await list(".github/workflows/ci.yml")).toEqual([]);
+    expect(requests).toEqual([`GET ${workflows}/ci.yml/runs`]);
+  });
+
+  for (const given of ["build and test", "CI.yml"]) {
+    test(`resolves ${given} to its ID after a 404`, async () => {
+      rest({
+        [`GET ${workflows}`]: {
+          workflows: [item(7, "Build and Test", "ci.yml")],
+        },
+        [`GET ${workflows}/7/runs`]: { workflow_runs: [] },
+      });
+
+      expect(await list(given)).toEqual([]);
+      expect(requests.at(-1)).toBe(`GET ${workflows}/7/runs`);
+    });
+  }
+
+  test("lists the workflows when none matches", async () => {
+    rest({
+      [`GET ${workflows}`]: { workflows: [item(7, "Build", "ci.yml")] },
+    });
+
+    await expect(list("Deploy")).rejects.toThrow(
+      "No workflow matches Deploy in owner/repo. Its workflows:\nBuild (ci.yml, 7)",
+    );
+  });
+
+  test("lists the workflows when more than one matches", async () => {
+    rest({
+      [`GET ${workflows}`]: {
+        workflows: [item(7, "Build", "ci.yml"), item(8, "build", "b.yml")],
+      },
+    });
+
+    await expect(list("Build")).rejects.toThrow(
+      "More than one workflow matches Build in owner/repo. Its workflows:\nBuild (ci.yml, 7)\nbuild (b.yml, 8)",
+    );
+  });
+
+  test("an unknown ID stays a 404", async () => {
+    rest({});
+
+    await expect(list("99")).rejects.toThrow("GitHub 404");
+    expect(requests).toEqual([`GET ${workflows}/99/runs`]);
+  });
+});
