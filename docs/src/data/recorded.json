@@ -27,13 +27,13 @@
     },
     {
       "pick": ["issues", "result"],
-      "ran": "Issue.query({ repo: \"acme/lantern\", labels: [\"bug\"] })",
+      "ran": "bugs",
       "lang": "json",
       "output": "[\n  {\n    \"number\": 42,\n    \"title\": \"Reconnect the stream after an idle timeout\",\n    \"state\": \"OPEN\",\n    \"labels\": [\n      {\n        \"name\": \"bug\"\n      },\n      {\n        \"name\": \"transport\"\n      }\n    ]\n  },\n  {\n    \"number\": 39,\n    \"title\": \"Keep a custom port in the webhook URL\",\n    \"state\": \"OPEN\",\n    \"labels\": [\n      {\n        \"name\": \"bug\"\n      }\n    ]\n  }\n]"
     },
     {
       "pick": ["issues", "error"],
-      "ran": "Issue.query({ repo: \"acme/lantern\", labels: [\"bug\"] })",
+      "ran": "bugs",
       "lang": "json",
       "note": "A 429 answer fails with GitHubHttpError, carrying the wait GitHub asked for.",
       "output": "{\n  \"_tag\": \"GitHubHttpError\",\n  \"status\": 429,\n  \"method\": \"POST\",\n  \"url\": \"https://api.github.com/graphql\",\n  \"message\": \"API rate limit exceeded.\",\n  \"documentationUrl\": null,\n  \"retryAfter\": 30,\n  \"rateLimit\": {\n    \"remaining\": 0,\n    \"reset\": 1798765432\n  }\n}"
@@ -42,7 +42,7 @@
       "pick": ["checks", "code"],
       "ran": "checks.ts",
       "lang": "ts",
-      "output": "import { PullRequest } from \"@timmo001/effect-gh\";\nimport { Effect } from \"effect\";\n\nexport const checks = (pr: number) =>\n  PullRequest.checks(pr, { repository: \"acme/lantern\", required: true });\n\nexport const program = checks(184).pipe(\n  Effect.map((result) =>\n    result.checks.filter((check) => check.bucket === \"fail\"),\n  ),\n  Effect.catchTag(\"GitHubGraphQLError\", (error) =>\n    Effect.logWarning(error.errors[0]?.message).pipe(Effect.as([])),\n  ),\n);\n"
+      "output": "import { PullRequest } from \"@timmo001/effect-gh\";\nimport { Effect } from \"effect\";\n\nexport const checks = (pr: number) =>\n  PullRequest.checks(pr, { repository: \"acme/lantern\", required: true });\n\n// Logs GraphQL errors. The result and the typed error both reach the caller.\nexport const program = checks(184).pipe(\n  Effect.tapErrorTag(\"GitHubGraphQLError\", (error) =>\n    Effect.logWarning(error.errors[0]?.message),\n  ),\n);\n"
     },
     {
       "pick": ["checks", "result"],
@@ -65,14 +65,14 @@
     },
     {
       "pick": ["rest", "result"],
-      "ran": "Api.json(\"…/releases/latest\", Release)",
+      "ran": "latest",
       "lang": "json",
       "note": "Only the fields in the Release schema are kept.",
       "output": "{\n  \"tag_name\": \"v2.4.0\",\n  \"name\": \"Lantern 2.4.0\",\n  \"published_at\": \"2027-01-02T10:15:00Z\"\n}"
     },
     {
       "pick": ["rest", "error"],
-      "ran": "Api.json(\"…/releases/latest\", Release)",
+      "ran": "latest",
       "lang": "json",
       "note": "A 404 answer fails with GitHubHttpError.",
       "output": "{\n  \"_tag\": \"GitHubHttpError\",\n  \"status\": 404,\n  \"method\": \"GET\",\n  \"url\": \"https://api.github.com/repos/acme/lantern/releases/latest\",\n  \"message\": \"Not Found\",\n  \"documentationUrl\": null,\n  \"retryAfter\": null,\n  \"rateLimit\": null\n}"

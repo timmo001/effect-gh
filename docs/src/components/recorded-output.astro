@@ -345,7 +345,7 @@ const codeThemes = {
     outline-offset: -2px;
   }
 
-  @media (pointer: coarse) {
+  @media (any-pointer: coarse) {
     .gw-recorded figure :global(pre > [data-blume-copy]) {
       min-inline-size: var(--gw-target-min, 44px);
       min-block-size: var(--gw-target-min, 44px);
@@ -492,7 +492,7 @@ const codeThemes = {
   }
 
   /* On a phone on its side: put switches beside the output and tighten chrome */
-  @media screen and (orientation: landscape) and (max-height: 500px) and (scripting: enabled) {
+  @media screen and (orientation: landscape) and (height < 500px) and (scripting: enabled) {
     .gw-recorded {
       grid-template-columns: max-content minmax(0, 1fr);
       grid-template-rows: auto 1fr;

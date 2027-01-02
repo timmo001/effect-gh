@@ -34,7 +34,7 @@ git clone https://github.com/timmo001/effect-gh.git .effect-gh
     mise run install &&
     mise exec -- npm pack --pack-destination ..
 )
-bun add ./timmo001-effect-gh-*.tgz
+npm install ./timmo001-effect-gh-*.tgz
 ```
 
 Keep the archive with your application for repeatable installs.

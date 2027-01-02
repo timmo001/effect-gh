@@ -89,9 +89,9 @@ const program = Effect.gen(function* () {
   const source = (name: string) =>
     fs.readFileString(path(`./docs-examples/${name}`));
 
-  const issuesRan = 'Issue.query({ repo: "acme/lantern", labels: ["bug"] })';
+  const issuesRan = "bugs";
 
-  const releaseRan = 'Api.json("…/releases/latest", Release)';
+  const releaseRan = "latest";
 
   const recordings: Recorded["recordings"] = [
     {
