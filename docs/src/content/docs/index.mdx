@@ -1,63 +1,112 @@
 ---
-title: Overview
-description: An Effect v4 client for GitHub's REST and GraphQL APIs.
+title: effect-gh
+description: An Effect v4 client for GitHub's REST and GraphQL APIs, with Schema decoding, typed errors and retries.
+mode: custom
 ---
 
-effect-gh is an Effect v4 client for GitHub's REST and GraphQL APIs. Each operation sends a request with a token, decodes the response through Schema and fails with a typed error, so you can compose GitHub work with the rest of your Effect program.
+<LandingOpening headline="Typed GitHub APIs for Effect v4.">
+  <a slot="actions" href="#install">Install</a>
+  <a slot="actions" href="/core">Read the docs</a>
+  <RecordedOutput />
+</LandingOpening>
 
-```ts
-import { NodeServices } from "@effect/platform-node";
-import { Effect, Layer } from "effect";
-import { Auth, Issue } from "@timmo001/effect-gh";
+<div id="get-started"></div>
 
-const program = Issue.list({ repo: "owner/repo", state: "open", limit: 10 });
+## Install it [#install]
 
-const github = Auth.layerFromEnv().pipe(Layer.provide(NodeServices.layer));
+<InstallSwitch href="/install">
+  <InstallOption platform="Bun">
 
-Effect.runPromise(program.pipe(Effect.provide(github)));
+```sh
+bun add github:timmo001/effect-gh
+bun add "effect@$(bun -p 'require("@timmo001/effect-gh/package.json").peerDependencies.effect')"
 ```
 
-## Get started
+  </InstallOption>
+  <InstallOption platform="Node">
 
-<Steps>
-  <Step title="Install">
-    Add the package and the Effect packages it needs. See [Install](/install).
-  </Step>
-  <Step title="Provide a token">
-    Build the `GitHub` layer from a token in the environment, the GitHub CLI or
-    your own. See [Core SDK](/core).
-  </Step>
-  <Step title="Call an operation">
-    Use the typed operations for repositories, issues, pull requests, workflows
-    and more. See [GitHub operations](/github).
-  </Step>
-</Steps>
+```sh
+git clone https://github.com/timmo001/effect-gh.git .effect-gh
+(
+  cd .effect-gh &&
+    mise install &&
+    mise run install &&
+    mise exec -- npm pack --pack-destination ..
+)
+bun add ./timmo001-effect-gh-*.tgz
+```
 
-## Reference
+  </InstallOption>
+  <InstallOption platform="Agent skill">
 
-<CardGroup cols={3}>
-  <Card title="Core SDK" href="/core">
-    The `GitHub` service, tokens, errors and the `/cli` subpath.
-  </Card>
-  <Card title="API requests" href="/api">
-    REST and GraphQL requests, pagination and retries.
-  </Card>
-  <Card title="GitHub operations" href="/github">
-    The typed operations by area.
-  </Card>
-  <Card title="Agents" href="/agents">
-    The agent skill and the OpenCode plugin.
-  </Card>
-  <Card title="Development" href="/development">
-    Checks, tooling drift and releases.
-  </Card>
-</CardGroup>
+```sh
+npx skills add timmo001/effect-gh
+```
 
-## Machine-readable docs
+  </InstallOption>
+</InstallSwitch>
 
-| URL                                       | Use                                      |
-| ----------------------------------------- | ---------------------------------------- |
-| https://effect-gh.timmo.dev/llms.txt      | Compact page index                       |
-| https://effect-gh.timmo.dev/llms-full.txt | Full docs bundle                         |
-| https://effect-gh.timmo.dev/mcp           | Hosted MCP (search, page and navigation) |
-| `/{route}.md`                             | One page as Markdown                     |
+## What it does [#reference]
+
+<FeatureGrid>
+  <Feature
+    title="Schema-decoded operations"
+    href="/github"
+    link="GitHub operations"
+  >
+    Typed modules for repositories, issues, pull requests, workflows, reviews,
+    releases and more. Selectors are validated before anything is sent.
+  </Feature>
+  <Feature title="REST, GraphQL and retries" href="/api" link="API requests">
+    Send custom REST and GraphQL requests, follow Link pagination, use
+    conditional 304 checks, guard rate limits and opt into transient retries on
+    reads.
+  </Feature>
+  <Feature title="Tokens and tagged errors" href="/core" link="Core SDK">
+    Build a GitHub layer from the environment, a Redacted token or the GitHub
+    CLI. Failures are tagged errors you can catch by name.
+  </Feature>
+  <Feature title="CLI subpath and agents" href="/agents" link="Agents">
+    Local git and gh-only commands live under `@timmo001/effect-gh/cli`,
+    alongside the repository agent skill and OpenCode plugin.
+  </Feature>
+</FeatureGrid>
+
+## Questions
+
+<Question question="Do I need the gh CLI installed?">
+  No for the main entry. `@timmo001/effect-gh` talks to GitHub's REST and
+  GraphQL APIs over `fetch` with a token. You only need `gh` for
+  `Auth.layerFromGhCli` or the `@timmo001/effect-gh/cli` subpath.
+</Question>
+
+<Question question="Does it retry mutations automatically?">
+  No. Every operation fails on the first error so a dropped connection never
+  repeats a write. Opt into `GitHub.retryTransient` on idempotent reads; it
+  respects `retry-after` and rate-limit resets.
+</Question>
+
+<Question question="Can one layer talk to both github.com and Enterprise Server?">
+  No. A layer only sends its token to its own host and rejects requests for any
+  other host with `GitHubInvalidOptionsError` before sending. Build one layer
+  per host.
+</Question>
+
+<Question question="How does it work with coding agents?">
+  The repository ships an agent skill (`npx skills add timmo001/effect-gh`) and
+  an OpenCode plugin for the `gh` Code Mode namespace, plus Markdown and MCP
+  docs below. See [Agents](/agents).
+</Question>
+
+## Machine-readable docs [#machine-readable-docs]
+
+| Surface                            | Use                                                          |
+| ---------------------------------- | ------------------------------------------------------------ |
+| [`/llms.txt`](/llms.txt)           | Compact page index                                           |
+| [`/llms-full.txt`](/llms-full.txt) | Full docs bundle                                             |
+| `https://effect-gh.timmo.dev/mcp`  | Hosted MCP endpoint (POST only: search, page and navigation) |
+| `/{route}.md`                      | One page as Markdown                                         |
+
+---
+
+[GitHub](https://github.com/timmo001/effect-gh) · [Issues](https://github.com/timmo001/effect-gh/issues) · [Changelog](/changelog) · [Development](/development) · [llms.txt](/llms.txt)

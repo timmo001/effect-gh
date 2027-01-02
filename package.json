@@ -42,7 +42,8 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "test": "bun test",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "docs:record": "bun scripts/docs-record.ts"
   },
   "peerDependencies": {
     "effect": "^4.1.0"

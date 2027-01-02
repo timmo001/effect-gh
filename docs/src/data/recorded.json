@@ -1,0 +1,81 @@
+{
+  "source": "Outputs recorded from @timmo001/effect-gh 1.1.0 against made-up GitHub responses. Nothing was sent to GitHub.",
+  "pickers": [
+    {
+      "label": "Call",
+      "options": [
+        { "value": "issues", "label": "Issues" },
+        { "value": "checks", "label": "PR checks" },
+        { "value": "rest", "label": "REST" }
+      ]
+    },
+    {
+      "label": "Show",
+      "options": [
+        { "value": "code", "label": "Code" },
+        { "value": "result", "label": "Result" },
+        { "value": "error", "label": "Typed error" }
+      ]
+    }
+  ],
+  "recordings": [
+    {
+      "pick": ["issues", "code"],
+      "ran": "issues.ts",
+      "lang": "ts",
+      "output": "import { NodeServices } from \"@effect/platform-node\";\nimport { Auth, GitHub, Issue } from \"@timmo001/effect-gh\";\nimport { Effect, Layer } from \"effect\";\n\nexport const bugs = Issue.query({\n  repo: \"acme/lantern\",\n  labels: [\"bug\"],\n  fields: [\"number\", \"title\", \"state\", \"labels\"],\n});\n\nexport const program = bugs.pipe(\n  GitHub.retryTransient({ times: 2 }),\n  Effect.catchTag(\"GitHubHttpError\", (error) =>\n    Effect.logWarning(`${error.status}: ${error.message}`).pipe(Effect.as([])),\n  ),\n);\n\nexport const github = Auth.layerFromEnv().pipe(\n  Layer.provide(NodeServices.layer),\n);\n"
+    },
+    {
+      "pick": ["issues", "result"],
+      "ran": "Issue.query({ repo: \"acme/lantern\", labels: [\"bug\"] })",
+      "lang": "json",
+      "output": "[\n  {\n    \"number\": 42,\n    \"title\": \"Reconnect the stream after an idle timeout\",\n    \"state\": \"OPEN\",\n    \"labels\": [\n      {\n        \"name\": \"bug\"\n      },\n      {\n        \"name\": \"transport\"\n      }\n    ]\n  },\n  {\n    \"number\": 39,\n    \"title\": \"Keep a custom port in the webhook URL\",\n    \"state\": \"OPEN\",\n    \"labels\": [\n      {\n        \"name\": \"bug\"\n      }\n    ]\n  }\n]"
+    },
+    {
+      "pick": ["issues", "error"],
+      "ran": "Issue.query({ repo: \"acme/lantern\", labels: [\"bug\"] })",
+      "lang": "json",
+      "note": "A 429 answer fails with GitHubHttpError, carrying the wait GitHub asked for.",
+      "output": "{\n  \"_tag\": \"GitHubHttpError\",\n  \"status\": 429,\n  \"method\": \"POST\",\n  \"url\": \"https://api.github.com/graphql\",\n  \"message\": \"API rate limit exceeded.\",\n  \"documentationUrl\": null,\n  \"retryAfter\": 30,\n  \"rateLimit\": {\n    \"remaining\": 0,\n    \"reset\": 1798765432\n  }\n}"
+    },
+    {
+      "pick": ["checks", "code"],
+      "ran": "checks.ts",
+      "lang": "ts",
+      "output": "import { PullRequest } from \"@timmo001/effect-gh\";\nimport { Effect } from \"effect\";\n\nexport const checks = (pr: number) =>\n  PullRequest.checks(pr, { repository: \"acme/lantern\", required: true });\n\nexport const program = checks(184).pipe(\n  Effect.map((result) =>\n    result.checks.filter((check) => check.bucket === \"fail\"),\n  ),\n  Effect.catchTag(\"GitHubGraphQLError\", (error) =>\n    Effect.logWarning(error.errors[0]?.message).pipe(Effect.as([])),\n  ),\n);\n"
+    },
+    {
+      "pick": ["checks", "result"],
+      "ran": "checks(184)",
+      "lang": "json",
+      "output": "{\n  \"checks\": [\n    {\n      \"name\": \"typecheck\",\n      \"state\": \"SUCCESS\",\n      \"bucket\": \"pass\",\n      \"link\": \"https://github.com/acme/lantern/actions/runs/901\",\n      \"workflow\": \"CI\"\n    },\n    {\n      \"name\": \"docs-build\",\n      \"state\": \"FAILURE\",\n      \"bucket\": \"fail\",\n      \"link\": \"https://github.com/acme/lantern/actions/runs/902\",\n      \"workflow\": \"Docs\"\n    }\n  ],\n  \"status\": \"failure\",\n  \"exitCode\": 1\n}"
+    },
+    {
+      "pick": ["checks", "error"],
+      "ran": "checks(999)",
+      "lang": "json",
+      "note": "A GraphQL answer with errors fails with GitHubGraphQLError.",
+      "output": "{\n  \"_tag\": \"GitHubGraphQLError\",\n  \"errors\": [\n    {\n      \"message\": \"Could not resolve to a PullRequest with the number of 999.\",\n      \"type\": \"NOT_FOUND\",\n      \"path\": [\n        \"repository\",\n        \"pullRequest\"\n      ]\n    }\n  ]\n}"
+    },
+    {
+      "pick": ["rest", "code"],
+      "ran": "release.ts",
+      "lang": "ts",
+      "output": "import { Api } from \"@timmo001/effect-gh\";\nimport { Effect, Schema } from \"effect\";\n\nconst Release = Schema.Struct({\n  tag_name: Schema.String,\n  name: Schema.String,\n  published_at: Schema.String,\n});\n\nexport const latest = Api.json(\n  { endpoint: \"repos/acme/lantern/releases/latest\", method: \"GET\" },\n  Release,\n);\n\nexport const program = latest.pipe(\n  Effect.catchTag(\"GitHubHttpError\", (error) =>\n    error.status === 404 ? Effect.succeed(null) : Effect.fail(error),\n  ),\n);\n"
+    },
+    {
+      "pick": ["rest", "result"],
+      "ran": "Api.json(\"…/releases/latest\", Release)",
+      "lang": "json",
+      "note": "Only the fields in the Release schema are kept.",
+      "output": "{\n  \"tag_name\": \"v2.4.0\",\n  \"name\": \"Lantern 2.4.0\",\n  \"published_at\": \"2027-01-02T10:15:00Z\"\n}"
+    },
+    {
+      "pick": ["rest", "error"],
+      "ran": "Api.json(\"…/releases/latest\", Release)",
+      "lang": "json",
+      "note": "A 404 answer fails with GitHubHttpError.",
+      "output": "{\n  \"_tag\": \"GitHubHttpError\",\n  \"status\": 404,\n  \"method\": \"GET\",\n  \"url\": \"https://api.github.com/repos/acme/lantern/releases/latest\",\n  \"message\": \"Not Found\",\n  \"documentationUrl\": null,\n  \"retryAfter\": null,\n  \"rateLimit\": null\n}"
+    }
+  ]
+}

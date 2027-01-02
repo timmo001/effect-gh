@@ -6,3 +6,7 @@ LICENSE
 .agents/skills/
 docs/.blume/
 docs/.blume-verify/
+docs/.wrangler/
+# Prettier breaks the landing page's inline links across lines, and MDX then
+# wraps their text in <p> inside <a>.
+docs/src/content/docs/index.mdx

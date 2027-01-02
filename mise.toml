@@ -77,6 +77,11 @@ depends = ["docs:install"]
 dir = "docs"
 run = "bun run lint"
 
+[tasks."docs:record"]
+description = "Record real effect-gh outputs against made-up fixtures for the docs landing page"
+depends = ["install"]
+run = "bun run docs:record"
+
 [tasks."docs:dev"]
 description = "Run the docs dev server"
 depends = ["docs:install"]

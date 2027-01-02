@@ -18,6 +18,8 @@ mise run docs:check
 
 `docs:dev` runs the dev server, and `docs:check` checks the pages, links and types in an isolated folder so it doesn't clash with a running dev server. Run `bun run brand` in `docs` to regenerate the logo PNGs and the GitHub social preview from `src/assets/logo.svg`.
 
+The home page's examples live in `scripts/docs-examples/`. `mise run docs:record` runs them against made-up responses and writes `docs/src/data/recorded.json`; run it after changing an example or what the SDK returns, and commit the result.
+
 ## Tooling drift
 
 `tooling.yml` records the gh release the SDK was last reviewed against, and `tooling/gh` holds a snapshot of the help and `--json` fields of every wrapped command at that release. Upkeep's [`drift` job](https://upkeep.timmo.dev/running#drift) flags when a newer [cli/cli](https://github.com/cli/cli/releases) release appears.
